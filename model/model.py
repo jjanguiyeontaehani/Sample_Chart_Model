@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 class ModelConfig:
     input_size: int = 14
     input_feature_variants: int = 1
-    window_size: int = 50
-    dim_model: int = 1024
+    window_size: int = 100
+    dim_model: int = 512
     dim_ff: int = 512 # 1024
     num_layers: int = 3 # 6
     num_heads: int = 4 # 8
@@ -20,20 +20,27 @@ class ModelConfig:
     reinit_percent: int = 0
     epoch: int = 200
     # future_offset: list = field(default_factory=lambda: [1])  # [1, 7, 14, 30]
-    future_offset: list = field(default_factory=lambda: [1, 7, 14, 30, 60, 90, 120, 150, 180])
-    val_clip_range: int = 400
     # future_offset: list = field(default_factory=lambda: [1, 2, 3, 4,5,6,7,8,9,10])
+    future_offset: list = field(default_factory=lambda: [1, 7, 14, 30, 60, 90, 120, 150, 180])
+    # val_clip_range: int = 400
+    val_clip_range: int = 0
     feature_cols: list = field(default_factory=lambda: [
-        'open', 'close', 'volume',
+        'open', 'close',
+        'volume',
         'macd', 'signal_line', 'macd_hist',
         'sma_10', 'sma_20', 'sma_50',
         'upper_band', 'lower_band', 'bollinger_width',
-        'rsi'])
+        'rsi'
+        ])
     target_col: str = 'close'
     error_threshold: float = 0.02
     pad_token_id: float = 0.0
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
     seed: int = 218
+
+    def __post_init__(self):
+        self.input_size = len(self.feature_cols) + 1
+        self.dim_head = self.dim_model // self.num_heads
 
 class Conv1d(nn.Module):
     def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0):
@@ -182,6 +189,7 @@ class TransformerModel(nn.Module):
         self.max_len = config.window_size * config.input_feature_variants
         self.dim_head = config.dim_head
         self.input_size = config.input_size
+        self.layer_count = config.num_layers
 
         self.conv1d = Conv1d(config.input_size, config.dim_model, kernel_size=3, padding=1)
         # self.conv1ds = nn.ModuleList([
@@ -193,10 +201,8 @@ class TransformerModel(nn.Module):
         #     nn.Dropout(config.dropout)
         # )
         self.embedding_dropout = nn.Dropout(config.dropout)
-        
-        self.layers = nn.ModuleList([
-            TransformerLayer(config) for _ in range(config.num_layers)
-        ])
+
+        self.layer = TransformerLayer(config)
 
         self.norm = RMSNorm(config.dim_model, eps=1e-6)
         self.output_projection = nn.Linear(config.dim_model, max(config.future_offset))
@@ -214,7 +220,7 @@ class TransformerModel(nn.Module):
         
     def forward(self, x, freqs_cis=None, attention_mask=None):
         if freqs_cis is None:
-            freqs_cis = precompute_freqs_cis(self.max_len, self.dim_head, device=x.device)
+            freqs_cis = precompute_freqs_cis(self.max_len, self.dim_head, device=x[0].device)
 
         x = self.conv1d(x[0])
 
@@ -226,9 +232,9 @@ class TransformerModel(nn.Module):
         # x = self.concat_projection(x)
         
         x = self.embedding_dropout(x)
-        
-        for layer in self.layers:
-            x = layer(x, freqs_cis=freqs_cis, mask=attention_mask)
+
+        for i in range(self.layer_count):
+            x = self.layer(x, freqs_cis=freqs_cis, mask=attention_mask)
 
         x = self.norm(x)
         last_hidden = x[:, -1, :]            # (B, D)

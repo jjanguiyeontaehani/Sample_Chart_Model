@@ -6,6 +6,7 @@ dist/
 wheels/
 logs/
 charts/
+preprocessed_data/
 *.egg-info
 
 # Virtual environments
