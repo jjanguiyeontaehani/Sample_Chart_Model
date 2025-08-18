@@ -1,4 +1,3 @@
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -8,7 +7,7 @@ from dataclasses import dataclass, field
 @dataclass
 class ModelConfig:
     input_size: int = 14
-    input_feature_variants: int = 2
+    input_feature_variants: int = 1
     window_size: int = 50
     dim_model: int = 1024
     dim_ff: int = 512 # 1024
@@ -16,13 +15,12 @@ class ModelConfig:
     num_heads: int = 4 # 8
     dropout: float = 0.1
     batch_size: int = 64
-    accumulate_grad_batches: int = 1
-    learning_rate: float = 0.000002
-    min_learning_rate: float = 0.0000001
+    learning_rate: float = 0.0005
+    min_learning_rate: float = 0.000001
     reinit_percent: int = 0
     epoch: int = 200
     # future_offset: list = field(default_factory=lambda: [1])  # [1, 7, 14, 30]
-    future_offset: list = field(default_factory=lambda: [1, 7, 14, 30])
+    future_offset: list = field(default_factory=lambda: [1, 7, 14, 30, 60, 90, 120, 150, 180])
     # future_offset: list = field(default_factory=lambda: [1, 2, 3, 4,5,6,7,8,9,10])
     feature_cols: list = field(default_factory=lambda: [
         'open', 'close', 'volume',
@@ -188,9 +186,10 @@ class TransformerModel(nn.Module):
         # self.conv1ds = nn.ModuleList([
         #     Conv1d(config.input_size, config.dim_model, kernel_size=3, padding=1) for _ in range(config.input_feature_variants)
         # ])
-        # self.concat_projection = nn.Linear(
-        #     config.dim_model * config.input_feature_variants,
-        #     config.dim_model
+        # self.concat_projection = nn.Sequential(
+        #     nn.Linear(config.dim_model * config.input_feature_variants, config.dim_model),
+        #     nn.GELU(),
+        #     nn.Dropout(config.dropout)
         # )
         self.embedding_dropout = nn.Dropout(config.dropout)
         
@@ -216,15 +215,15 @@ class TransformerModel(nn.Module):
         if freqs_cis is None:
             freqs_cis = precompute_freqs_cis(self.max_len, self.dim_head, device=x.device)
 
+        x = self.conv1d(x[0])
+
         # x_all = []
         # # x is list of tensors for each feature variant
         # for i, sub_x in enumerate(x):
         #     x_all.append(self.conv1ds[i](sub_x))
-
         # x = torch.cat(x_all, dim=-1)
-        x = self.conv1d(x[0])
-
         # x = self.concat_projection(x)
+        
         x = self.embedding_dropout(x)
         
         for layer in self.layers:
@@ -235,7 +234,7 @@ class TransformerModel(nn.Module):
         log_return = self.output_projection(last_hidden).squeeze(-1)  # (B,)
 
         predicted_prices = torch.exp(log_return)
-        predicted_prices = torch.clamp(predicted_prices, min=0.3, max=1.7)
+        predicted_prices = torch.clamp(predicted_prices, min=0.3, max=2.0)
         return predicted_prices
 
 def create_attention_mask(input, pad_token_id=0):

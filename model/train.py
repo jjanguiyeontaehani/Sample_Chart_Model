@@ -1,18 +1,14 @@
 import time
 import csv
-import functools
 from math import floor
 import pandas as pd
-from datetime import timedelta
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.nn.init as init
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-# from torch.amp import autocast, GradScaler
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.tensorboard import SummaryWriter
 
@@ -100,7 +96,7 @@ class MultiScaleStockDataset(Dataset):
 
         return h_data, d_data, targets
 
-def load_multiscale_stock_data(hourly_path, daily_path, config):
+def load_multiscale_stock_data(hourly_path, daily_path, config): # todo: add multi stock support
     def read_file(path):
         with open(path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
@@ -175,7 +171,6 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
     
     optimizer = optim.AdamW(model.parameters(), lr=config.learning_rate, betas=(0.9, 0.98), eps=1e-9)
     scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.7, patience=7, min_lr= config.min_learning_rate)
-    # scaler = GradScaler()
     freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=config.device)
 
     for epoch in range(config.epoch):
@@ -183,15 +178,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         epoch_loss = 0.0
         batch_count = 0
         optimizer.zero_grad()
-
-        if 'cuda' in str(config.device):
-            device_type = 'cuda'
-        else:
-            device_type = 'cpu'
-
-        # with autocast(device_type=device_type):
         for i, batch in enumerate(train_dataloader):
-            # batch['input'] is a list of tensors for each feature variant
             input = [x.to(config.device, dtype=torch.float32) for x in batch['input']]
             labels = batch['labels'].to(config.device, dtype=torch.float32)
             attention_mask = batch['attention_mask'].to(config.device, dtype=torch.bool)
@@ -204,16 +191,11 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
                 reduction='mean'
             )
 
-            # scaler.scale(loss).backward()
             loss.backward()
             epoch_loss += loss.item()
             batch_count += 1
 
-            # scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            # scaler.step(optimizer)
-            # scaler.update()
-            # optimizer.zero_grad()
             optimizer.step()
             optimizer.zero_grad()
 
@@ -291,12 +273,6 @@ def validate_model(model, dataloader, freqs_cis, config):
     batch_count = 0
     
     with torch.no_grad():
-        if 'cuda' in str(config.device):
-            device_type = 'cuda'
-        else:
-            device_type = 'cpu'
-
-        # with autocast(device_type=device_type):
         for batch in dataloader:
             input = [x.to(config.device) for x in batch['input']]
             labels = batch['labels'].to(config.device)
@@ -343,7 +319,7 @@ if __name__ == "__main__":
     start = time.time()
     trainfilenames = [
         # "data/testh.csv",
-        "data/QQQ_1h_2023-08-02_2025-07-01.csv",
+        "data/QQQ_1h_2023-08-03_2025-08-01.csv",
         # "data/test.csv",
         "data/QQQ_1d_2020-01-01_2025-08-01.csv"
     ]
