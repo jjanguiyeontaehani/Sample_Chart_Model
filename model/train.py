@@ -1,4 +1,5 @@
 import time
+import math
 import csv
 from math import floor
 import pandas as pd
@@ -8,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
+from functools import partial
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.tensorboard import SummaryWriter
@@ -25,11 +27,23 @@ class MultiScaleStockDataset(Dataset):
         self.future_offset = config.future_offset
 
         self.hourly_df = self._load_df(hourly_data, hourly=True)
-        self.daily_df = self._load_df(daily_data, hourly=False)
+        self.daily_df = self._load_df(daily_data, hourly=False) if len(daily_data) > 0 else None
 
+        self.hourly_np = self.hourly_df.to_numpy(dtype=np.float32)
+        self.hourly_index = self.hourly_df.index
+        
+        if self.daily_df is not None:
+            self.daily_np = self.daily_df.to_numpy(dtype=np.float32)
+            self.daily_index = self.daily_df.index
+        else:
+            self.daily_np = None
+            self.daily_index = None
+            
         self.samples = self._build_samples()
 
     def _load_df(self, rows, hourly=True):
+        if len(rows) == 0:
+            return pd.DataFrame(columns=['Date'] + self.feature_cols).set_index('Date')
         df = pd.DataFrame(rows, columns=['Date'] + self.feature_cols)
         df['Date'] = pd.to_datetime(df['Date'])
         df = df.set_index('Date')
@@ -37,67 +51,78 @@ class MultiScaleStockDataset(Dataset):
         return df
 
     def _build_samples(self):
-        hourly_index = self.hourly_df.index
-        daily_index = self.daily_df.index
-
-        hourly_index_set = set(hourly_index)
-        daily_index_set = set(daily_index)
-
         samples = []
-        for h_start in range(len(hourly_index) - self.window_size - max(self.future_offset)):
-            h_range = hourly_index[h_start:h_start + self.window_size]
-            if not all(date in hourly_index_set for date in h_range):
-                continue
+        hourly_indices = np.arange(len(self.hourly_df))
+        if self.daily_df is not None:
+            daily_index_map = {date.normalize(): i for i, date in enumerate(self.daily_df.index)}
+        else:
+            daily_index_map = None
 
-            date_only = h_range[-1].normalize()
+        for h_start in range(len(self.hourly_df) - self.window_size - max(self.future_offset)):
+            h_range = np.arange(h_start, h_start + self.window_size)
+            
+            date_only = self.hourly_index[h_start + self.window_size - 1].normalize()
+            d_range = None
+            
+            if daily_index_map is not None and date_only in daily_index_map:
+                d_end_idx = daily_index_map[date_only]
+                d_range = np.arange(d_end_idx - self.window_size, d_end_idx)
 
-            idx_arr = daily_index.get_indexer([date_only], method='backfill')
-            if daily_index[idx_arr[0]] > date_only:
-                continue
-            if idx_arr[0] < self.window_size:
-                continue
-
-            d_end = idx_arr[0]
-            d_range = daily_index[d_end - self.window_size:d_end]
-
-            if not all(date in daily_index_set for date in d_range):
-                continue
-
-            future_times = hourly_index[h_start + self.window_size : h_start + self.window_size + max(self.future_offset)]
-
-            samples.append((h_range, d_range, future_times))
+                if not all(self.daily_index[i].normalize() in daily_index_map for i in d_range):
+                    continue
+            
+            future_indices = np.arange(h_start + self.window_size, h_start + self.window_size + max(self.future_offset))
+            samples.append((h_range, d_range, future_indices))
         return samples
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
-        h_range, d_range, future_times = self.samples[idx]
+        h_indices, d_indices, future_indices = self.samples[idx]
 
-        h_data = torch.tensor(self.hourly_df.loc[h_range].values, dtype=torch.float32)
-        d_data = torch.tensor(self.daily_df.loc[d_range].values, dtype=torch.float32)
+        h_data = self.hourly_np[h_indices]
+        
+        if d_indices is not None and self.daily_np is not None:
+            d_data = self.daily_np[d_indices]
+        else:
+            d_data = np.empty((0, len(self.feature_cols)), dtype=np.float32)
 
-        norm_val = h_data[-1, self.target_idx].item()
-        target_h_feature = h_data[:, self.target_idx].unsqueeze(1)
-        target_h_feature = target_h_feature / norm_val
-        h_data = torch.cat([h_data, target_h_feature], dim=1)
-        target_d_feature = d_data[:, self.target_idx].unsqueeze(1)
-        target_d_feature = target_d_feature / norm_val
-        d_data = torch.cat([d_data, target_d_feature], dim=1)
+        h_data_tensor = torch.from_numpy(h_data)
+        d_data_tensor = torch.from_numpy(d_data)
+        
+        norm_val = h_data_tensor[-1, self.target_idx].item()
+        h_data_tensor = torch.cat([h_data_tensor, h_data_tensor[:, self.target_idx].unsqueeze(1) / norm_val], dim=1)
+        
+        if d_data_tensor.numel() > 0:
+            d_data_tensor = torch.cat([d_data_tensor, d_data_tensor[:, self.target_idx].unsqueeze(1) / norm_val], dim=1)
 
-        targets = torch.tensor(
-            [
-                self.hourly_df.loc[t].iloc[self.target_idx] if t in self.hourly_df.index else self.daily_df.loc[t].iloc[self.target_idx] 
-                for t in future_times
-            ],
-            dtype=torch.float32
-        )
+        targets_np = self.hourly_np[future_indices, self.target_idx]
+        targets = torch.from_numpy(targets_np)
         targets /= norm_val
 
-        return h_data, d_data, targets
+        return h_data_tensor, d_data_tensor, targets
 
-def load_multiscale_stock_data(hourly_path, daily_path, config): # todo: add multi stock support
+def collate_fn_global(batch, config):
+    h, d, y = zip(*batch)
+    h = pad_sequence(h, batch_first=True, padding_value=float(config.pad_token_id))
+    d = pad_sequence(d, batch_first=True, padding_value=float(config.pad_token_id))
+    y = pad_sequence(y, batch_first=True, padding_value=float(config.pad_token_id))
+    is_positive = (y > 0).float()
+    input = [h, d]
+    attention_mask = create_attention_mask(h)
+
+    return {
+        'input': input,
+        'labels': y,
+        'is_positive': is_positive,
+        'attention_mask': attention_mask
+    }
+
+def load_multiscale_stock_data(hourly_paths, daily_paths, config):
     def read_file(path):
+        if path is None:  # daily can be None
+            return []
         with open(path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
             return [
@@ -105,62 +130,57 @@ def load_multiscale_stock_data(hourly_path, daily_path, config): # todo: add mul
                 for row in reader if all(row[col] != '' for col in config.feature_cols)
             ]
 
-    hourly_data = read_file(hourly_path)
-    daily_data = read_file(daily_path)
+    def process_fn(hourly_data, daily_data, split):
+        def get_stock_area(hourly_data, period):
+            closes = [row[config.feature_cols.index(config.target_col)] for row in hourly_data]
 
-    total_len = len(hourly_data)
-    usable_len = total_len - config.window_size - max(config.future_offset)
-    train_end = floor(usable_len * 0.7)
-    valid_end = floor(usable_len * 0.85)
+            returns = [math.log(closes[i] / closes[i-1]) for i in range(1, len(closes))]
 
-    train_data_h = hourly_data[:train_end + config.window_size + max(config.future_offset)]
-    valid_data_h = hourly_data[train_end:valid_end + config.window_size + max(config.future_offset)]
-    test_data_h = hourly_data[valid_end:]
+            max_vol = -1
+            max_start = 0
 
-    print("total data length:", total_len)
-    print("train data length:", len(train_data_h))
-    print("valid data length:", len(valid_data_h))
-    print("test data length:", len(test_data_h))
+            for start in range(len(returns) - period + 1):
+                window = returns[start:start+period]
+                mean = sum(window) / period
+                variance = sum((x - mean) ** 2 for x in window) / period
+                std = math.sqrt(variance)
 
-    def collate_fn(batch):
-        h, d, y = zip(*batch)
-        h = pad_sequence(h, batch_first=True, padding_value=float(config.pad_token_id))
-        d = pad_sequence(d, batch_first=True, padding_value=float(config.pad_token_id))
-        y = pad_sequence(y, batch_first=True, padding_value=float(config.pad_token_id))
-        is_positive = (y > 0).float()
-        input = [h, d]
+                if std > max_vol:
+                    max_vol = std
+                    max_start = start
 
-        return {
-            'input': input,
-            'labels': y,
-            'is_positive': is_positive,
-            'attention_mask': create_attention_mask(h)
-        }
+            print(f"extracting {split} data from {hourly_data[max_start][0]} to {hourly_data[max_start+period][0]}")
 
-    train_dl = DataLoader(
-        MultiScaleStockDataset(train_data_h, daily_data, config), 
-        batch_size=config.batch_size, 
-        shuffle=False, 
-        collate_fn=collate_fn,
-        pin_memory=True
-    )
-    valid_dl = DataLoader(
-        MultiScaleStockDataset(valid_data_h, daily_data, config), 
-        batch_size=config.batch_size, 
-        shuffle=False, 
-        collate_fn=collate_fn, 
-        pin_memory=True
-    )
-    test_dl = DataLoader(
-        MultiScaleStockDataset(test_data_h, daily_data, config), 
-        batch_size=config.batch_size, 
-        shuffle=False, 
-        collate_fn=collate_fn,
-        pin_memory=True
-    )
+            return hourly_data[max_start:max_start+period+1]
 
+        hourly_data = get_stock_area(hourly_data, config.val_clip_range)
+        return hourly_data, daily_data
+
+    dataloaders = []
+    for i, (h_path, d_path) in enumerate(zip(hourly_paths, daily_paths)):
+        hourly_data = read_file(h_path)
+        daily_data = read_file(d_path)
+
+        if process_fn is not None and i > 0:  # i=0 → train, i=1 → valid, i=2 → test
+            hourly_data, daily_data = process_fn(hourly_data, daily_data, split=['train','valid','test'][i])
+
+        dataset = MultiScaleStockDataset(hourly_data, daily_data, config)
+        collator = partial(collate_fn_global, config=config)
+
+        dl = DataLoader(
+            dataset,
+            batch_size=config.batch_size,
+            shuffle=False,
+            collate_fn=collator,
+            pin_memory=True,
+            num_workers=1
+        )
+        dataloaders.append(dl)
+
+    train_dl, valid_dl, test_dl = dataloaders
     return train_dl, valid_dl, test_dl
 
+import torch.profiler
 def train_model(model, train_dataloader, validation_dataloader, test_dataloader, config, writer=None):
     startTime = time.time()
     avg_loss = config.reinit_percent
@@ -178,6 +198,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         epoch_loss = 0.0
         batch_count = 0
         optimizer.zero_grad()
+        
         for i, batch in enumerate(train_dataloader):
             input = [x.to(config.device, dtype=torch.float32) for x in batch['input']]
             labels = batch['labels'].to(config.device, dtype=torch.float32)
@@ -198,6 +219,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
             optimizer.zero_grad()
+
 
 
         avg_loss = epoch_loss / batch_count
@@ -232,7 +254,9 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
                 for i, error_trend in enumerate(error_trends):
                     if i+1 in config.future_offset:
                         writer.add_scalar(f'Error Trend/validation_offset_{i+1}', error_trend, epoch+1)
-
+            if prof is not None:
+                prof.export_chrome_trace(f"profiler_epoch_{epoch+1}.json")
+                print(prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=10))
         # if config.learning_rate / 50 > optimizer.param_groups[0]['lr']:
         #     print("Learning rate is too low, stopping training.")
         #     break
@@ -324,6 +348,11 @@ if __name__ == "__main__":
         "data/QQQ_1d_2020-01-01_2025-08-01.csv"
     ]
 
+    datafiles = [
+        "data/TQQQ_1h_2023-08-15_2025-08-14.csv", # train
+        "data/AAPL_1h_2023-08-15_2025-08-14.csv", # validation
+        "data/GOOGL_1h_2023-08-15_2025-08-14.csv" # test
+    ]
 
     print("Start reading data")
     config.dim_head = config.dim_model // config.num_heads
@@ -341,9 +370,15 @@ if __name__ == "__main__":
             torch.backends.cudnn.benchmark = False
         setSeed(config.seed)
 
+    # train_dataloader, validation_dataloader, test_dataloader = load_multiscale_stock_data(
+    #     hourly_path=trainfilenames[0],
+    #     daily_path=trainfilenames[1],
+    #     config=config
+    # )
+
     train_dataloader, validation_dataloader, test_dataloader = load_multiscale_stock_data(
-        hourly_path=trainfilenames[0],
-        daily_path=trainfilenames[1],
+        hourly_paths=datafiles,
+        daily_paths=[None, None, None],  # daily data can be None
         config=config
     )
 

@@ -21,6 +21,7 @@ class ModelConfig:
     epoch: int = 200
     # future_offset: list = field(default_factory=lambda: [1])  # [1, 7, 14, 30]
     future_offset: list = field(default_factory=lambda: [1, 7, 14, 30, 60, 90, 120, 150, 180])
+    val_clip_range: int = 400
     # future_offset: list = field(default_factory=lambda: [1, 2, 3, 4,5,6,7,8,9,10])
     feature_cols: list = field(default_factory=lambda: [
         'open', 'close', 'volume',
