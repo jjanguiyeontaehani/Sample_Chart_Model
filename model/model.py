@@ -64,9 +64,15 @@ def precompute_freqs_cis(max_len: int, dim_head: int, device: str = 'cpu') -> to
 
 
 def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
-    batch_size, seq_len, num_heads, dim_head = x.size()
+    # x: (B, H, T, D) -- the layout produced by MultiHeadAttention (after transpose(1, 2)).
+    # freqs_cis: (1, max_len, D/2). Rotation must be applied along the time axis T,
+    # identically for every head.
+    batch_size, num_heads, seq_len, dim_head = x.size()
+    assert seq_len <= freqs_cis.size(1), (
+        f"sequence length {seq_len} exceeds precomputed RoPE length {freqs_cis.size(1)}"
+    )
 
-    freqs_cis_reshaped = freqs_cis[:, :seq_len, :].unsqueeze(2).expand(-1, -1, num_heads, -1)
+    freqs_cis_reshaped = freqs_cis[:, :seq_len, :].unsqueeze(1)  # (1, 1, T, D/2), broadcast over B and H
 
     real = x[..., :dim_head // 2]
     imag = x[..., dim_head // 2:]
@@ -202,7 +208,11 @@ class TransformerModel(nn.Module):
         # )
         self.embedding_dropout = nn.Dropout(config.dropout)
 
-        self.layer = TransformerLayer(config)
+        # Independent weights per layer. NOTE: this renames state_dict keys from
+        # "layer.*" (one shared layer) to "layers.{i}.*", so checkpoints saved before
+        # this change cannot be loaded with load_state_dict (and the RoPE fix changes
+        # the function anyway) -- retrain instead.
+        self.layers = nn.ModuleList([TransformerLayer(config) for _ in range(config.num_layers)])
 
         self.norm = RMSNorm(config.dim_model, eps=1e-6)
         self.output_projection = nn.Linear(config.dim_model, max(config.future_offset))
@@ -233,8 +243,8 @@ class TransformerModel(nn.Module):
         
         x = self.embedding_dropout(x)
 
-        for i in range(self.layer_count):
-            x = self.layer(x, freqs_cis=freqs_cis, mask=attention_mask)
+        for layer in self.layers:
+            x = layer(x, freqs_cis=freqs_cis, mask=attention_mask)
 
         x = self.norm(x)
         last_hidden = x[:, -1, :]            # (B, D)

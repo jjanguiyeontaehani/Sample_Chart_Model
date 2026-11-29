@@ -225,7 +225,10 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             labels = batch['labels'].to(config.device, dtype=torch.float32)
             attention_mask = batch['attention_mask'].to(config.device, dtype=torch.bool)
 
-            # outputs = model(input, freqs_cis=freqs_cis, attention_mask=attention_mask)
+            # attention_mask is intentionally NOT passed (same as validate_model): every window
+            # is a fixed-length slice of past bars (no padding) and targets lie strictly after
+            # the window, so bidirectional attention inside the window leaks no future data.
+            # If you enable it, pass it in validate_model too to keep train/eval consistent.
             outputs = model(input, freqs_cis=freqs_cis)
             loss = F.mse_loss(
                 outputs.view(-1),
@@ -237,6 +240,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             epoch_loss += loss.item()
             batch_count += 1
 
+            # One optimizer update per batch (must stay inside the batch loop).
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
             optimizer.zero_grad()
