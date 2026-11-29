@@ -66,6 +66,7 @@ evaluate_model: persistence/drift baseline 대비 skill, 방향 정확도, 3-cla
 | `model/predict.py` | checkpoint로 CSV 마지막 window 예측 |
 | `configs/default.toml` | 모든 설정 필드의 기본값과 설명 |
 | `parse_chart.ipynb` | CSV 생성 notebook(아래 참고) |
+| `data/fetch_alpaca.py` | Alpaca 시간봉 수집기(2016~현재, 아래 'Alpaca 시간봉 수집') |
 | `tests/` | pytest 스위트(합성 데이터, CPU) |
 | `scripts/test.ps1`, `scripts/test.sh` | 테스트 실행 래퍼 |
 
@@ -143,6 +144,26 @@ python model/predict.py  --checkpoint checkpoints/xxx.pt --data data/AAPL_1h_...
 CSV 재생성: 저장소 루트에서 notebook을 열고 cell 1 값을 정한 뒤 cell 0 → 1 → 2 → 4 순서로 실행한다.
 
 기존 `TQQQ_1h_2023-08-15_2025-08-14.csv`는 예전 notebook 버그(두 barrier가 모두 맞고 pt가 먼저일 때 `/ current_value` 누락)로 `tb_return` 8행에 원시 가격이 들어 있다. 기본 설정(`recompute_labels=True`)은 이 열을 쓰지 않아 영향이 없다. 파일 자체를 고치려면 위 방법으로 재생성한다. notebook cell 4의 점수 탐색은 `trade_count < min_trades`일 때 정의되기 전의 `score`를 참조하던 버그를 `continue`로 고쳤다.
+
+## Alpaca 시간봉 수집 (`data/fetch_alpaca.py`)
+
+yfinance 1h는 최근 730일만 주므로 2016년~현재 시간봉은 Alpaca Market Data로 받는다. `requests`로 REST(`/v2/stocks/bars`)를 직접 호출한다(alpaca-py보다 가볍고 429/페이지네이션을 직접 제어). 이 저장소에서는 **아직 실데이터를 받아 보지 않았고**, 테스트는 모두 mock이다.
+
+```sh
+uv pip install --python .venv/Scripts/python.exe -r pyproject.toml --extra alpaca
+python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ --start 2016-01-01 --end today --out data
+```
+
+**키 발급**: alpaca.markets에 가입 → Paper Trading 계정 → API Keys 생성(무료, 입금 불필요). `.env.example`을 `.env`로 복사해 `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`를 채운다(`.env`는 git 제외). 환경변수로 직접 넣어도 된다. 키는 출력/로그에 찍지 않는다.
+
+- 출력: `data/{SYMBOL}_1h_alpaca_{start}_{end}.csv`, 열 `Date,open,high,low,close,volume`(로더가 지표/라벨을 다시 계산하므로 원시 OHLCV면 충분). `Date`는 기존 CSV와 같은 **UTC 봉 시작 시각, tz 없는 문자열**이다. 파일명의 `alpaca` 태그로 yfinance 파일과 섞이지 않는다.
+- 옵션: `--adjustment all|split|dividend|raw`(기본 `all` = 분할+배당 보정, yfinance `auto_adjust`와 같은 기준), `--feed iex|sip`(기본 iex=무료, sip=유료), `--all-hours`(정규장 필터 해제; 기본은 뉴욕 평일 09~15시 시작 봉만), `--chunk year|month`, `--no-resume`.
+- 이어받기: 같은 symbol/start의 기존 alpaca 파일이 있으면 마지막 타임스탬프 이후만 받아 합치고(중복 제거) 파일명의 end를 갱신한다. 429/5xx는 지수 백오프(`Retry-After` 존중)로 재시도한다. 구간은 연 단위로 나눠 받고 페이지네이션(`next_page_token`)을 따른다.
+
+주의
+- **보정 기준이 시점마다 달라진다**: `adjustment=all`은 받은 시점 기준 보정이다. 이어받기로 붙인 새 구간은 그 이후에 생긴 분할/배당이 반영되지 않은 기준이라 과거 구간과 어긋날 수 있다. TQQQ처럼 분할이 잦은 종목(2017·2018·2022·2025 등)은 분할이 생긴 뒤 `--no-resume`으로 전체를 다시 받는다.
+- **봉 경계가 yfinance와 30분 다르다**: yfinance는 09:30 시작 봉(floor 후 시 라벨), Alpaca는 시계 정렬 봉(09:00 봉 = 09:30~10:00 개장분, 15:00 봉 = 15:00~16:00)이다. 시 라벨(UTC 13~20시)은 같지만 봉 내용이 같지 않으므로 두 출처를 한 모델 학습에 섞지 않는다.
+- IEX feed는 IEX 거래소 체결만 집계해 거래량이 SIP(전체 시장)보다 작고 일부 봉이 비어 있을 수 있다. 조기 폐장일은 봉 수가 적다. 최근 15분은 무료 SIP에서 막히므로 `--end today`는 지금-16분까지만 받는다.
 
 ## 알려진 제약 / 아직 검증하지 않은 것
 
