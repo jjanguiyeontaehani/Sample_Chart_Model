@@ -69,6 +69,7 @@ evaluate_model: persistence/drift baseline 대비 skill, 방향 정확도, 3-cla
 | `data/fetch_alpaca.py` | Alpaca 시간봉 수집기(2016~현재, 아래 'Alpaca 시간봉 수집') |
 | `data/exog.py` | exogenous 특징(시장 ETF, 전일 VIX, FOMC/CPI/실적일) 수집·생성 |
 | `scripts/vol_exp.py`, `scripts/vol_report.py`, `scripts/run_vol_final.sh` | 변동성/레짐/방향 실험(walk-forward)과 집계 |
+| `model/risk.py` | 리스크 레이어: `VolForecaster`(변동성 예측, save/load, walk-forward), `RiskOverlay`(예측 → 목표 노출), t+1 시가 체결 backtest, CLI(`backtest`/`fit`/`predict`) |
 | `scripts/baselines.py` | 방향 신호용 비신경망 baseline |
 | `tests/` | pytest 스위트(합성 데이터, CPU) |
 | `scripts/test.ps1`, `scripts/test.sh` | 테스트 실행 래퍼 |
@@ -184,13 +185,89 @@ python scripts/vol_report.py --strategy             # runs/vol/results.jsonl 집
 - 결과는 `runs/experiments_sample.md`에 있다. 요약: 변동성은 HGB+exog가 HAR보다 h=7/30에서 MSE 13-16%, QLIKE 16-18% 좋다(3/3 fold). 변동성 타깃 포지션은 B&H 대비 Sharpe가 같고 MDD가 약 3%p 낮다. 방향은 exog를 넣어도 edge가 없다.
 - 필요 패키지(GPU venv에 설치함): `arch`, `yfinance`, `scipy`.
 
+## 리스크 관리 레이어 (`model/risk.py`)
+
+변동성 예측으로 **종목별 목표 노출(0~cap)** 을 계산한다. 주문은 내지 않는다(연구용 출력이며 투자 조언이 아니다).
+
+- `VolForecaster`: 미래 log 실현변동성 log√Σr²(h=7봉=1거래일, h=30봉)을 예측한다. 방법은 `ewma`(hl 35봉), `har`(log-HAR+시간대), `harx`(log-HAR + HGB와 **같은** exog 열, OLS), `harx_lvl`(분산 수준 HAR-X), `hgb`(base+exog HGB), `ens`(hgb와 harx의 log-RV 단순 평균)이다. `fit(frames, train_end)`는 타깃 구간이 `train_end` 앞에서 끝나는 표본만 쓴다. train에서만 계산한 통계(종목별 결정 봉 예측의 중앙값·3분위, 분산 보정 계수, 선형모형 결측 대체값)와 설정·특징 목록을 `save/load`(pickle + 사람이 읽는 `.json`)로 저장한다. `walk_forward()`는 fold마다 train만으로 다시 학습한다.
+- `RiskOverlay` + `OverlayConfig`: 정책은 `vt`(목표변동성 = k × train 중앙값 예측변동성, 노출 = k·exp(median−p)), `regime`(train 예측 3분위 기준 high/mid 구간에서 노출 축소), `combo`(vt × regime), `bh`이다. 공통 규칙은 EMA 평활(`smooth`), no-trade band(`band`), 최소 노출(`floor`), 상한(`cap`, 1.5는 레버리지), drawdown brake(전략 낙폭이 X를 넘으면 노출 × `dd_mult`, X·`dd_release` 아래로 회복하면 해제)이다.
+- 체결 시점은 고정이다. 하루 마지막 1h 봉 종가에서 결정하고 **다음 거래일 시가에 체결**한다. 밤사이 갭(종가→시가)은 이전 노출로, 시가→종가는 새 노출로 받고, 비용은 시가에서 |Δ노출| × bp로 낸다. 현금 수익률과 레버리지 차입 비용은 0으로 둔다.
+
+```sh
+python -m model.risk backtest                      # 3-fold walk-forward 비교 -> runs/risk/ (report.md, records.jsonl, sharpe_tests.json, ...) 약 2.5분, CPU
+python -m model.risk fit                           # 전체 이력으로 배포용 학습 -> checkpoints/risk/ (forecaster.pkl/.json, policy.json)
+python -m model.risk fit --method hgb --out checkpoints/risk_hgb
+python -m model.risk predict [--symbols TQQQ]      # 최신 봉 기준 예측 변동성 + 다음 시가 권장 노출(JSON)
+python model/predict.py --checkpoint ... --data ... --risk-model checkpoints/risk --risk-symbol AAPL   # 기존 예측 출력에 "risk" 항목 추가
+```
+
+`predict`는 정책의 경로 의존 상태(평활, band, drawdown)를 최근 252거래일 재생으로 만든다. exog 캐시가 가격 데이터보다 오래되면 `warning`을 붙인다(`python -m data.exog fetch`로 갱신).
+
+### 실험 설정
+- 데이터: AAPL/GOOGL/QQQ/TQQQ 1h(2016-01~2026-11-27). expanding walk-forward 3 fold(70/15/15, 경계는 거래일 시작에 맞춤). test 구간: fold0 2022-06-27~2023-08-17, fold1 2023-11-15~2025-04-09, fold2 2025-04-10~2026-11-27.
+- 선택: fold마다 정책 grid(vt: h∈{7,30}·k∈{0.6..1.5}·band∈{0,0.1,0.2}·smooth∈{1,0.5}·floor∈{0,0.25}, vt15는 cap 1.5, regime: high∈{0,0.25,0.5}·mid∈{1,0.75}, combo: k·high·dd∈{없음,10,20,30%})에서 **val의 4종목 평균 Sharpe(5bp)** 가 가장 높은 설정을 고른다. 예측기마다 같은 grid와 같은 규칙을 쓰므로 차이는 예측에서 온다. test는 보고만 한다.
+- 지표: 일별 수익률 기준 CAGR, 연변동성, Sharpe, Sortino, MDD, Calmar, 연 회전율(one-way), 평균 노출, 비용 drag(0bp 대비 CAGR 감소). PORT = 4종목 sleeve 동일가중(매일 재조정, sleeve 간 비용 무시). "같은 변동성 B&H MDD"는 B&H 수익률을 전략의 실현변동성에 맞게 상수배한 뒤의 MDD로, 노출을 줄여서 생긴 효과와 타이밍 효과를 나눠 보려는 것이다.
+- 통계: 세 test 구간(겹치지 않음, 약 1,100거래일)을 이어 붙여 짝지은 stationary bootstrap(평균 block 10일, 4,000회)으로 ΔSharpe의 95% CI와 양측 p를 구한다.
+
+### 예측 정확도 (test, 종목 통합, mean±std over fold)
+| 예측 | h=7 MSE | h=7 QLIKE | h=30 MSE | h=30 QLIKE |
+|---|---|---|---|---|
+| EWMA | 0.360±0.061 | 0.631±0.101 | 0.153±0.036 | 0.316±0.074 |
+| log-HAR+시간대 | 0.290±0.042 | 0.612±0.091 | 0.136±0.026 | 0.287±0.069 |
+| log-HAR-X(같은 exog) | 0.258±0.026 | 0.544±0.070 | 0.117±0.021 | **0.251±0.063** |
+| HAR-X(분산 수준) | 1.028±0.192 | 2.329±0.270 | 0.673±0.119 | 1.686±0.504 |
+| HGB+exog | 0.251±0.022 | 0.585±0.044 | 0.115±0.026 | 0.288±0.081 |
+| **앙상블 HGB+log-HAR-X** | **0.244±0.025** | **0.535±0.057** | **0.108±0.023** | **0.251±0.065** |
+
+QLIKE는 train 분산 보정 계수를 쓴다. HGB는 train에 과적합한 만큼 보정 계수가 작게 잡혀 QLIKE가 불리하다(이전 실험은 val 보정이라 0.515였다). 같은 exog를 넣은 log-HAR-X가 HGB와 MSE가 거의 같다(h7 0.258 vs 0.251, h30 0.117 vs 0.115). 즉 ML 이득의 대부분은 exog 특징에서 온다. 앙상블이 가장 좋지만 차이는 작다. 수준 HAR-X는 log 공간에서 매우 나쁘다.
+
+### 오버레이 결과 (test, 5bp, mean±std over 3 fold; fold마다 val로 선택한 정책)
+| 종목 | 예측 | 정책 | Sharpe | ΔSharpe vs EWMA [95% CI] p | CAGR % | MDD % | 같은 변동성 B&H MDD % | 노출 | 연 회전 | drag 5/10bp |
+|---|---|---|---|---|---|---|---|---|---|---|
+| PORT | B&H | - | 0.92±0.40 | - | 27.9±13.8 | 31.8±4.9 | 31.8 | 1.00 | 0 | 0.05/0.09pp |
+| PORT | EWMA | vt | 0.99±0.34 | - | 16.6±8.7 | 15.8±1.5 | 16.2±1.6 | 0.55 | 1.3 | 0.09/0.19pp |
+| PORT | HAR | vt | 0.99±0.32 | -0.04 [-0.21, +0.13] 0.60 | 15.2±5.4 | 15.0±2.4 | 15.9±2.5 | 0.52 | 2.2 | 0.14/0.27pp |
+| PORT | HAR-X | vt | 0.97±0.36 | +0.01 [-0.19, +0.21] 0.92 | 19.2±11.9 | 18.3±2.3 | 18.1±1.5 | 0.63 | 5.5 | 0.37/0.73pp |
+| PORT | HGB | vt | 0.93±0.37 | -0.04 [-0.22, +0.15] 0.66 | 18.1±11.1 | 18.5±2.8 | 18.0±1.6 | 0.63 | 8.4 | 0.56/1.12pp |
+| PORT | 앙상블 | vt | 0.99±0.35 | +0.01 [-0.19, +0.20] 0.95 | 20.3±10.9 | 20.2±2.4 | 19.6±0.3 | 0.68 | 3.6 | 0.24/0.48pp |
+| PORT | HGB | vt cap1.5 | 0.94±0.30 | -0.12 [-0.46, +0.23] 0.51 | 16.0±3.2 | 19.1±6.3 | 19.6±7.1 | 0.67 | 3.1 | 0.21/0.41pp |
+| PORT | HGB | regime | 0.73±0.52 | -0.07 [-0.46, +0.30] 0.72 | 16.2±13.5 | 19.9±3.6 | 19.7±5.7 | 0.67 | 23.0 | 1.32/2.62pp |
+| PORT | HGB | combo(+DD) | 0.87±0.39 | -0.01 [-0.35, +0.33] 0.96 | 15.5±8.9 | 17.7±1.8 | 18.2±3.5 | 0.66 | 15.2 | 0.81/1.73pp |
+| TQQQ | B&H | - | 0.75±0.19 | - | 32.4±16.0 | 56.4±2.5 | 56.4 | 1.00 | 0 | 0.05/0.10pp |
+| TQQQ | EWMA | vt | 0.84±0.09 | - | 24.4±4.7 | 29.1±6.2 | 30.6±5.1 | 0.54 | 1.1 | 0.08/0.16pp |
+| TQQQ | HAR | vt | 0.91±0.25 | +0.05 [-0.16, +0.26] 0.62 | 26.0±8.1 | 26.7±6.5 | 29.9±4.0 | 0.51 | 1.9 | 0.13/0.26pp |
+| TQQQ | HAR-X | vt | 0.79±0.16 | -0.01 [-0.25, +0.23] 0.94 | 26.7±11.9 | 34.3±7.8 | 34.6±5.7 | 0.63 | 5.6 | 0.40/0.79pp |
+| TQQQ | HGB | vt | 0.73±0.22 | -0.08 [-0.32, +0.18] 0.52 | 23.4±11.8 | 35.9±10.4 | 34.1±6.5 | 0.63 | 7.7 | 0.53/1.06pp |
+| TQQQ | 앙상블 | vt | 0.81±0.18 | +0.01 [-0.22, +0.23] 0.91 | 28.5±11.5 | 37.7±7.0 | 37.2±4.1 | 0.69 | 3.6 | 0.26/0.51pp |
+| TQQQ | HAR-X | combo(+DD) | 0.92±0.08 | +0.23 [-0.19, +0.65] 0.28 | 27.7±3.9 | 26.6±4.5 | 30.5±3.6 | 0.56 | 16.9 | 1.20/3.24pp |
+| AAPL | B&H / EWMA / HGB | vt | 0.93 / 0.80 / 1.00 | HGB +0.18 [-0.11, +0.45] 0.23 | 24.3 / 13.9 / 17.8 | 25.1 / 16.1 / 15.7 | - / 14.5 / 14.7 | 1 / 0.62 / 0.67 | | |
+| GOOGL | B&H / EWMA / HGB | vt | 0.73 / 0.79 / 0.70 | HGB -0.08 [-0.29, +0.14] 0.46 | 20.9 / 14.1 / 14.9 | 31.8 / 16.3 / 19.9 | - / 16.7 / 19.7 | 1 / 0.49 / 0.59 | | |
+| QQQ | B&H / EWMA / HGB | vt | 0.92 / 0.99 / 0.89 | HGB -0.07 [-0.29, +0.15] 0.54 | 19.8 / 10.7 / 11.2 | 21.3 / 10.5 / 12.7 | - / 10.9 / 12.4 | 1 / 0.54 / 0.64 | | |
+
+전체 표(종목 × 예측 6종 × 정책 5종, Sortino·Calmar 포함)는 `runs/risk_results.md`와 `runs/risk/report.md`에 있다.
+
+해석:
+- **더 좋은 예측이 오버레이 성과를 의미 있게 높이지 않았다.** HGB/앙상블은 예측 오차가 EWMA보다 30% 작고 HAR보다 13-20% 작지만, 정책 5종 × 종목 5개에서 ΔSharpe(vs EWMA, HAR, HAR-X) 95% CI가 거의 모두 0을 포함한다. 275개 비교 중 p<0.05는 4개이고, 모두 앙상블이 **더 나쁜** 쪽이다(다중 비교를 감안하면 우연 수준). HGB 노출은 하루 단위로 더 많이 움직여(연 회전 8 vs EWMA 1.3) 비용 drag도 커진다.
+- 변동성 타깃 자체의 효과는 위험 축소다. MDD가 B&H의 절반 수준이고(PORT 31.8→15-20%, TQQQ 56→27-38%) Sharpe는 B&H와 통계적으로 같다(PORT EWMA vt +0.12 [-0.20, +0.43]). 하지만 "같은 변동성 B&H MDD"가 전략 MDD와 거의 같으므로, MDD 감소는 대부분 **평균 노출을 줄인 결과**이고 타이밍 효과는 작다(TQQQ HAR vt 26.7% vs 29.9%가 가장 큰 차이다).
+- regime 필터와 drawdown brake(combo)는 회전이 커서(대부분 연 13-33) 비용을 빼면 vt보다 낫지 않다. cap 1.5(레버리지)는 이득이 없었다(HAR은 val에서 cap 1과 같은 설정을 골랐고, 나머지는 Sharpe가 같거나 낮았다).
+- val로만 고른 고정 기본값(아래)은 모든 fold의 val 평균으로 정했다. val 구간이 모두 2025-04-09 이전이므로 fold2 test에서만 깨끗하게 평가된다: PORT Sharpe 1.38(B&H 1.48), MDD 13.3%(B&H 24.8%), 노출 0.57, 회전 1.5. TQQQ Sharpe 0.98(B&H 1.01), MDD 29.7%(B&H 52.8%).
+
+권장 기본 정책(`DEFAULT_POLICY`, `fit` 기본값): **vt, cap 1.0, h=30, k=0.6(목표변동성 = 0.6 × train 중앙값 예측변동성), band 0.2, smooth 0.5, floor 0, DD brake 없음, 예측기 HAR.** HGB도 val에서 floor(0.25)만 다른 같은 설정을 골랐다. 예측기는 HAR을 기본으로 한다. 성과가 같으면 더 단순하고 회전이 낮은 쪽이 낫기 때문이다. 변동성 숫자 자체(리스크 보고)는 앙상블/HGB가 더 정확하다. cap이 걸리지 않는 구간에서는 Sharpe가 k와 무관하므로, k는 성과 변수라기보다 **위험 예산**(원하는 변동성)으로 정하면 된다. 0.6은 grid의 하한이다.
+
+### 제약
+- 투자 조언이 아니다. 비용은 회전당 5/10bp 고정이다. 슬리피지, 시가 체결 불확실성, 차입 비용(cap 1.5), 현금 이자, 세금은 넣지 않았다. 레버리지 ETF(TQQQ)의 실제 체결·괴리도 반영하지 않았다.
+- test는 3개 구간, 약 4.4년이다. bootstrap CI가 넓어서 ΔSharpe 0.2 정도의 차이는 검출하기 어렵다.
+- 정책 grid 선택 기준은 val Sharpe 하나다. MDD나 Calmar 기준으로 고르면 결과가 다를 수 있다(시험하지 않음).
+- 결정은 하루 1번(마지막 봉)이다. `periods(mode='bar')`로 봉 단위도 계산할 수 있지만 실험하지 않았다.
+- HGB 하이퍼파라미터는 고정이다(이전 실험과 같고 튜닝하지 않음). Transformer 예측기는 이 레이어에 넣지 않았다(이전 실험에서 HGB+exog보다 나빴다).
+
 ## 알려진 제약 / 아직 검증하지 않은 것
 
 - 기본 라벨(변동성 장벽 k=1.0)의 실제 CSV 클래스 분포(sell/hold/buy, %): AAPL 21.6/56.1/22.3, GOOGL 21.4/53.5/25.1, TQQQ 22.3/52.9/24.8, QQQ(2023-08-03~) 22.4/52.0/25.6. 고정 5%/7%에서는 AAPL hold 94.6%, GOOGL 93.0%, TQQQ 65.8%였다. 라벨 계산만 했고 학습은 하지 않았다.
 - 신호 임계값은 val 하나에서 고르므로 val이 짧으면 과적합될 수 있다. 다중 seed·walk-forward 결과의 표준편차로 확인해야 한다.
 - AMP(bf16)와 GPU 경로는 테스트하지 않았다(테스트는 CPU 전용).
 
-- 실데이터 실험 결과는 `runs/experiments_sample.md`에 있다(방향 신호는 edge 없음, 변동성 예측은 HAR보다 나음). 테스트는 합성 데이터의 동작만 확인한다.
+- 실데이터 실험 결과는 `runs/experiments_sample.md`(방향 신호는 edge 없음, 변동성 예측은 HAR보다 나음)와 `runs/risk_results.md`(리스크 레이어: 더 좋은 예측이 오버레이 Sharpe를 높이지 않음)에 있다. 테스트는 합성 데이터의 동작만 확인한다.
 - 예전 checkpoint(`.pth`, format 2)는 호환되지 않는다(RoPE 수정, layer별 가중치, 입출력 형식, causal 구조 변경). 재학습 필요.
 - dense loss·patching·symbol/달력 embedding이 실제 성능에 주는 효과는 미검증이다(합성 데이터의 동작만 확인). 하루 봉 수가 24를 넘는 데이터(예: 15분봉)는 세션 순번이 23에서 잘린다.
 - `daily_paths`는 무시한다(모델은 hourly window만 사용).
