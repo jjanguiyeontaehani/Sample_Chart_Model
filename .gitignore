@@ -20,3 +20,6 @@ performance.txt
 
 # Alpaca long-history downloads (data/fetch_alpaca.py --out data/alpaca); never commit data
 data/alpaca/
+
+# exogenous raw downloads (python -m data.exog fetch)
+data/exog/
