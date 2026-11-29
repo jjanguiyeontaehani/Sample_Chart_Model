@@ -18,6 +18,8 @@ dependencies = [
 dev = ["pytest>=9.2.0"]
 # parse_chart.ipynb (CSV 생성/라벨 탐색)에만 필요
 notebook = ["yfinance", "matplotlib", "jupyter"]
+# data/fetch_alpaca.py (Alpaca 시간봉 수집)
+alpaca = ["requests>=2.32", "python-dotenv>=1.0"]
 
 # 코드는 설치되는 패키지가 아니라 model/ 안의 모듈이다. 의존성만 설치한다:
 #   uv pip install -r pyproject.toml --extra dev
