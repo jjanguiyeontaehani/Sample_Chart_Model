@@ -1,0 +1,5 @@
+# label | run tag (PU = 64-symbol pooled; earn = per-symbol earnings dates, else AAPL/GOOGL proxy)
+HAR-X PU | uni__harx
+HAR-X PU earn | uni_earn__harx
+HGB PU | uni__hgb
+HGB PU earn | uni_earn__hgb

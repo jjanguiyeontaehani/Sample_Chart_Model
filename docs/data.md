@@ -24,7 +24,7 @@ python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ QQQ --start 2016-01-01 --e
 
 ## yfinance CSV와 `parse_chart.ipynb`
 
-`data/*.csv`의 작은 예제 파일은 yfinance에서 받은 것이다. notebook은 CSV를 새로 받거나 triple-barrier 라벨 파라미터를 탐색할 때만 쓴다(`--extra notebook`, 저장소 루트에서 실행). 로더가 원시 OHLCV에서 feature와 라벨을 다시 계산하므로 기존 CSV를 그대로 써도 된다. 절차: cell 1에서 `symbol`/`resolution`/`from_date`/`to_date` 지정 → cell 0 → 1 → 2(다운로드·`data/{symbol}_{resolution}_{from}_{to}.csv` 저장) → 4(라벨 탐색, `labels`·`tb_return` 열 추가).
+`data/*.csv`의 작은 예제 파일(AAPL·GOOGL·TQQQ·QQQ 1h 2023-08~2025-08, QQQ 일봉)은 yfinance에서 받은 것이고 코드·테스트는 읽지 않는다. 중복이던 `TQQQ_..._2025-08-14 copy.csv`와 짧은 `QQQ_1h_2023-08-02_2025-07-01.csv`는 삭제했다. 예전 notebook 버그로 TQQQ CSV의 `tb_return` 8행(2024-07-30~2025-04-09, buy 라벨)에 비율 대신 장벽 가격(51-68)이 들어 있던 것은 `/ close`로 고쳤다(라벨은 그대로, 기본 로더는 라벨을 다시 계산하므로 결과 무관). notebook은 CSV를 새로 받거나 triple-barrier 라벨 파라미터를 탐색할 때만 쓴다(`--extra notebook`, 저장소 루트에서 실행). 로더가 원시 OHLCV에서 feature와 라벨을 다시 계산하므로 기존 CSV를 그대로 써도 된다. 절차: cell 1에서 `symbol`/`resolution`/`from_date`/`to_date` 지정 → cell 0 → 1 → 2(다운로드·`data/{symbol}_{resolution}_{from}_{to}.csv` 저장) → 4(라벨 탐색, `labels`·`tb_return` 열 추가).
 
 ## 64종목 universe (`model/pooled.py`)
 
@@ -50,6 +50,9 @@ python scripts/pooled_exp.py quality        # -> runs/pooled/quality.csv
 
 ```sh
 python -m data.exog fetch [--env-file PATH] [--end DATE] [--skip-alpaca]   # -> data/exog/ (git 제외)
+python -m data.exog earnings [--symbols ...] [--refresh]                   # 실적일 캐시 (기본 64종목)
 ```
 
-시장 ETF 1h(SPY QQQ IWM TLT HYG UUP GLD XLK VIXY, Alpaca), 일별 ^VIX/^VIX9D/^VIX3M·실적일(yfinance), FOMC·CPI 일정(코드에 목록과 출처). 인과성: ETF는 같은 봉(종가 시점에 알려짐, 결측은 forward-fill), 일별 VIX는 **하루 지연**(D일 봉은 D-1 종가), FOMC·CPI는 미리 공지된 날짜, 실적일은 장 마감 후 발표면 다음 거래일이고 남은 일수는 15거래일로 상한. 64종목의 실적일 특징은 AAPL/GOOGL 실적일을 대리값으로 쓴다. `tests/test_vol_exog.py`가 미래 값을 바꿔도 과거 특징이 그대로인지 확인한다. exog 캐시가 가격 데이터보다 오래되면 `python -m model.risk predict`가 `warning`을 붙인다.
+시장 ETF 1h(SPY QQQ IWM TLT HYG UUP GLD XLK VIXY, Alpaca), 일별 ^VIX/^VIX9D/^VIX3M·실적일(yfinance), FOMC·CPI 일정(코드에 목록과 출처). 인과성: ETF는 같은 봉(종가 시점에 알려짐, 결측은 forward-fill), 일별 VIX는 **하루 지연**(D일 봉은 D-1 종가), FOMC·CPI는 미리 공지된 날짜, 실적일은 장 마감 후 발표면 다음 거래일이고 남은 일수는 15거래일로 상한. 실적일 특징은 기본(`earnings='proxy'`)으로 AAPL/GOOGL 외 종목에 AAPL+GOOGL 실적일을 대리값으로 쓰고, `earnings='own'`(`risk.feature_frame(..., earnings='own')`, `scripts/pooled_exp.py run --earnings own`)이면 각 종목의 `data/exog/earnings_<SYM>.csv`를 쓴다.
+
+실적일 범위(yfinance `get_earnings_dates(limit=100)`, 2026-11 기준): 개별주 53종목 모두 2016-01 이전부터 덮는다(종목당 57-100행, 가장 늦게 시작하는 ABBV 2013-03, META 2012-07). 2016-2026에서 발표 간격이 120일을 넘는 곳은 COST(133일)·PEP(139일) 각 1번(한 분기 누락 추정). ETF 11종(QQQ TQQQ SPY IWM XLK XLF XLE XLV XLY TLT GLD)은 실적일이 없어 대리값을 쓴다. yfinance는 실제 발표일만 주고 일정이 언제 공지됐는지는 없다. 대형주는 보통 2-4주 전에 공지하므로 남은 일수를 15거래일에서 자르지만, 더 늦게 공지되거나 바뀐 일정은 약간의 미래 정보가 될 수 있다. `tests/test_vol_exog.py`가 미래 값을 바꿔도 과거 특징이 그대로인지 확인한다. exog 캐시가 가격 데이터보다 오래되면 `python -m model.risk predict`가 `warning`을 붙인다.
