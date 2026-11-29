@@ -311,6 +311,8 @@ class VolForecaster:
             feats = {s: self._prep(s, feats[s]) if s in self.fscale else feats[s] for s in feats}
         self.feature_cols = cols if 'hgb' in self._parts() else []
         self.exog_cols = [c for c in cols if c not in _base_cols() and not c.startswith('sym_')] if self.use_exog else []
+        if self.commonality and not self.use_exog:   # commonality columns enter the linear models without exog too
+            self.exog_cols = [c for c in COMMON_COLS if c in cols]
         if self.exog_cols:
             tr = pd.concat([feats[s][self.exog_cols].iloc[WARM:train_end] for s in syms]).astype(float)
             self.fill = {c: (float(v) if np.isfinite(v) else 0.0) for c, v in tr.mean().items()}

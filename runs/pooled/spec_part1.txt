@@ -1,0 +1,33 @@
+# label | run tag (P4 = 4-symbol pooled, PU = 64-symbol pooled, PS = per-symbol; cm = commonality; tn/fn = per-symbol target/feature norm)
+EWMA | uni__ewma
+HAR P4 | base__har
+HAR-X P4 | base__harx
+HGB P4 | base__hgb
+HARNet-X P4 | base__harnet_x
+HAR-X P4 cm | orig_cm__harx
+HGB P4 cm | orig_cm__hgb
+HARNet-X P4 cm | orig_cm__harnet_x
+HAR-X P4 tn+fn | orig_ss__harx
+HGB P4 tn+fn | orig_ss__hgb
+HARNet-X P4 tn+fn | orig_ss__harnet_x
+HAR PU | uni__har
+HAR-X PU | uni__harx
+HGB PU | uni__hgb
+HARNet-X PU | uni__harnet_x
+HAR-X PU cm | uni_cm__harx
+HGB PU cm | uni_cm__hgb
+HARNet-X PU cm | uni_cm__harnet_x
+HAR-X PU cm tn | uni_cm_sn__harx
+HGB PU cm tn | uni_cm_sn__hgb
+HARNet-X PU cm tn | uni_cm_sn__harnet_x
+HAR-X PU cm fn | uni_cm_ns__harx
+HGB PU cm fn | uni_cm_ns__hgb
+HARNet-X PU cm fn | uni_cm_ns__harnet_x
+HAR-X PU cm tn+fn | uni_cm_ss__harx
+HGB PU cm tn+fn | uni_cm_ss__hgb
+HARNet-X PU cm tn+fn | uni_cm_ss__harnet_x
+HAR-X PS | uni_ps__harx
+HGB PS | uni_ps__hgb
+HAR-X PS cm | uni_ps_cm__harx
+HGB PS cm | uni_ps_cm__hgb
+HARNet-X PS cm | uni_ps_cm__harnet_x

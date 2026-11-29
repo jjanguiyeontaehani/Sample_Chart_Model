@@ -1,6 +1,6 @@
 """Pooled multi-symbol universe for the risk layer (opt-in; nothing here changes model/risk.py defaults).
 
-* ``UNIVERSE``: the original 4 symbols + 50 liquid US large caps across sectors + 10 major ETFs, all with Alpaca SIP
+* ``UNIVERSE``: the original 4 symbols + 51 liquid US large caps across sectors + 9 major ETFs, all with Alpaca SIP
   1h history since 2016-01 (``python -m data.fetch_alpaca --symbols ... --out data/alpaca``, adjustment=all,
   09:30-anchored bars). Excluded on purpose: dual-class/dotted tickers (BRK.B), and names with a ticker change or a
   listing after 2016 (e.g. FB->META is kept only because Alpaca serves the full history under META; checked by

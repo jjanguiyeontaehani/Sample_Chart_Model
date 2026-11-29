@@ -70,6 +70,9 @@ evaluate_model: persistence/drift baseline 대비 skill, 방향 정확도, 3-cla
 | `data/exog.py` | exogenous 특징(시장 ETF, 전일 VIX, FOMC/CPI/실적일) 수집·생성 |
 | `scripts/vol_exp.py`, `scripts/vol_report.py`, `scripts/run_vol_final.sh` | 변동성/레짐/방향 실험(walk-forward)과 집계 |
 | `model/risk.py` | 리스크 레이어: `VolForecaster`(변동성 예측, save/load, walk-forward), `RiskOverlay`(예측 → 목표 노출), t+1 시가 체결 backtest, CLI(`backtest`/`fit`/`predict`) |
+| `model/harnet.py` | HARNet 회귀기(OLS-HAR로 초기화한 선형층 + 0으로 초기화한 잔차망, QLIKE/MSE 손실, val 조기 종료). `risk.py`의 `harnet`/`harnet_x`/`ens2`가 사용 |
+| `model/pooled.py` | 64종목 universe 목록, 공통 bar grid 정렬과 데이터 품질 표, 종목별 레짐/장벽 라벨(train 통계만 사용) |
+| `scripts/pooled_exp.py`, `scripts/pooled_val.py` | HARNet·다종목 통합 walk-forward 실험(`run`/`report`/`quality`)과 val 정확도 집계 |
 | `scripts/baselines.py` | 방향 신호용 비신경망 baseline |
 | `tests/` | pytest 스위트(합성 데이터, CPU) |
 | `scripts/test.ps1`, `scripts/test.sh` | 테스트 실행 래퍼 |
@@ -261,6 +264,44 @@ QLIKE는 train 분산 보정 계수를 쓴다. HGB는 train에 과적합한 만�
 - 결정은 하루 1번(마지막 봉)이다. `periods(mode='bar')`로 봉 단위도 계산할 수 있지만 실험하지 않았다.
 - HGB 하이퍼파라미터는 고정이다(이전 실험과 같고 튜닝하지 않음). Transformer 예측기는 이 레이어에 넣지 않았다(이전 실험에서 HGB+exog보다 나빴다).
 
+### 추가 옵션: HARNet, 다종목 통합 학습, 종목별 라벨링 (모두 opt-in)
+
+기존 기본값(`METHODS`, CLI 기본 예측기·정책, `DEFAULT_POLICY`, `DEFAULT_METHOD='har'`, 저장 형식)은 그대로다. 기존 출력은 변경 전 master에서 만든 스냅샷과 같다(`tests/test_additivity.py`, `tests/data/`). 예전 checkpoint도 그대로 로드된다.
+
+- `VolForecaster` 새 방법: `harnet`(HAR 설계), `harnet_x`(HAR-X와 같은 exog 열), `ens2`(구성원 평균, 기본 `harnet_x`+`harx`, `ens_members=[...]`로 변경). HARNet은 OLS로 맞춘 log-HAR(-X)를 선형층 초기값으로 쓰고, 잔차 MLP(또는 `arch='tcn'`: 최근 log|r|에 대한 dilated causal conv)의 출력층을 0으로 초기화한다. 그래서 step 0의 예측은 HAR(-X)와 같다. scaling은 train 행에서만 계산한다. 조기 종료는 walk-forward의 val 구간으로 한다(`fit(..., val_end=)`; val이 없으면 종목마다 train의 마지막 15%). GPU가 있으면 GPU를 쓴다. 기본값은 val로 골랐다(MSE 손실, lr 3e-4, dropout 0.3, wd 1e-2). `harnet_params={'loss': 'qlike', ...}`로 바꿀 수 있다.
+- 종목별 정규화: `target_norm='symbol'`(log-RV를 종목별 train 평균·표준편차로 z-score; `'global'`은 통합 통계), `feat_norm='symbol'`(연속 특징을 종목별 train 통계로 표준화). `commonality=True`는 공통 bar grid에서 64종목 횡단면 평균 log-RV(1/7/35/147봉), 횡단면 표준편차, SPY log-RV를 추가한다. 모두 봉 t의 종가까지만 쓴다.
+- 종목별 라벨(`model/pooled.py`): 레짐 3분위(`regime_thresholds`)와 변동성 장벽 k·σ_종목·√h(`barrier_sigma` + `barrier_labels`, `labels.triple_barrier_labels` 사용)를 그 종목의 train 구간 통계로 정한다. `mode='global'`은 비교용이다.
+- `python -m model.risk backtest --forecasters ... harnet_x ens2`도 쓸 수 있다(기본 목록은 그대로).
+
+```sh
+python -m data.fetch_alpaca --symbols <pooled.UNIVERSE> --start 2016-01-01 --end 2026-11-27 --out data/alpaca --env-file <.env>
+python scripts/pooled_exp.py quality                       # 데이터 품질 -> runs/pooled/quality.csv
+python scripts/pooled_exp.py run --set universe --methods harx hgb harnet_x --commonality --tag uni_cm
+python scripts/pooled_exp.py report --spec runs/pooled/spec_part1.txt --ref "HAR-X P4" --labels "HAR-X PU cm"
+```
+
+데이터: universe는 원래 4종목에 대형주 51개와 ETF 9개를 더한 64종목이다(Alpaca SIP, adjustment=all, 09:30 기준 1h, 2016-01-04~2026-11-27, 종목당 19,114-19,128봉, git 무시 `data/alpaca/`).
+- tech: MSFT AMZN NVDA META AVGO ORCL ADBE CRM CSCO INTC AMD QCOM TXN
+- comm: NFLX DIS CMCSA VZ T
+- fin: JPM BAC WFC GS MS C V MA AXP
+- health: JNJ UNH PFE MRK ABBV LLY TMO ABT
+- staples: WMT PG KO PEP COST
+- discretionary: HD MCD NKE SBUX
+- energy/industrial: XOM CVX CAT BA HON UNP LMT
+- ETF: SPY IWM XLK XLF XLE XLV XLY TLT GLD
+
+모든 종목이 2016-01-04부터 있어서 상장이 늦어 제외한 종목은 없다. META(구 FB)는 Alpaca가 전체 이력을 META로 준다. BRK.B 같은 점 표기 티커는 일부러 뺐다. 중복 봉과 NaN은 없다. NYSE 상장 종목은 2021-10-25와 2022-03-08에 SIP 봉이 6-7개씩 빠져 있다(종목당 최대 14봉). 이 봉은 직전 종가의 평평한 봉으로 채웠다(수익률 0). 상장이 늦거나 결측이 많은 종목을 자동으로 빼는 규칙은 `align_universe`에 있다. 다른 종목의 exog 실적일 특징은 AAPL/GOOGL 실적일을 대리값으로 쓴다(기존 QQQ/TQQQ와 같은 규칙, 종목별 실적일은 받지 않음).
+
+결과(test, 3 fold; 전체 표는 `runs/risk_results.md`):
+- **HARNet**: test에서 HAR(-X)와 사실상 같다. harnet_x vs HAR-X: h7 MSE -0.7%(p 0.04), QLIKE -0.4%(p 0.38). h30은 +1.2/+2.4%(유의하지 않음). ens2도 HAR-X와 같다. 기존 `ens`(HGB+HAR-X)가 여전히 가장 정확하다. 기본 정책 오버레이의 ΔSharpe는 모두 CI가 0을 포함한다.
+- **원래 4종목**: 64종목 통합과 공통 특징 모두 같은 특징의 HAR-X를 fold 잡음 이상으로 이기지 못했다. 가장 좋은 HGB PU cm도 MSE는 -1.5/-3.8%(CI가 0 포함)이고 h7 QLIKE는 +4%로 더 나쁘다.
+- **64종목 전체**: 통합 학습이 종목별 학습보다 확실히 낫다(HAR-X MSE 4-9%, HGB 16-32% 낮음). 통합 HGB가 가장 좋다(HAR-X 대비 h7 -4.9%, h30 -10.3%, p<0.001). 공통 특징은 HAR-X에서만 작게 도움이 됐다(-1.4~-2.2%).
+- **종목별 정규화**: 선형 모델에서는 ±1% 이내로 거의 무관하다. HGB에서는 해롭다(64종목 h30 MSE +8~+14%).
+- **종목별 라벨**: 종목 간 클래스 비율을 맞춘다. 예를 들어 4종목 장벽 hit 비율 범위가 통합 기준 [0.02, 0.53]에서 종목별 기준 [0.11, 0.25]로 좁아진다. 통합 라벨의 높은 F1/AUC는 대부분 종목 간 변동성 수준 차이를 맞힌 결과다.
+- **오버레이**: Sharpe가 체계적으로 바뀌지 않았다. 약 60개 비교 중 p<0.05는 4개로, 다중 비교를 감안하면 우연 수준이다. 그래서 배포 기본값(HAR, `DEFAULT_POLICY`)은 바꾸지 않았다.
+
+실행 시간(RTX 4070 laptop + CPU 32 thread): HARNet 4종목 fold당 약 5-15초, 64종목 통합 fold당 약 70-80초. HGB 64종목 통합 fold당 약 75-100초. 전체 실험은 약 1시간 걸렸다. Transformer vol head는 이번에 다시 돌리지 않았다(이전 실험에서 HGB보다 나빴다).
+
 ## 알려진 제약 / 아직 검증하지 않은 것
 
 - 기본 라벨(변동성 장벽 k=1.0)의 실제 CSV 클래스 분포(sell/hold/buy, %): AAPL 21.6/56.1/22.3, GOOGL 21.4/53.5/25.1, TQQQ 22.3/52.9/24.8, QQQ(2023-08-03~) 22.4/52.0/25.6. 고정 5%/7%에서는 AAPL hold 94.6%, GOOGL 93.0%, TQQQ 65.8%였다. 라벨 계산만 했고 학습은 하지 않았다.
@@ -272,6 +313,6 @@ QLIKE는 train 분산 보정 계수를 쓴다. HGB는 train에 과적합한 만�
 - dense loss·patching·symbol/달력 embedding이 실제 성능에 주는 효과는 미검증이다(합성 데이터의 동작만 확인). 하루 봉 수가 24를 넘는 데이터(예: 15분봉)는 세션 순번이 23에서 잘린다.
 - `daily_paths`는 무시한다(모델은 hourly window만 사용).
 - `reinit_percent`는 예약 필드로 아직 쓰이지 않는다. `val_clip_range`는 기본 0(끔).
-- symbol 공통 scaler를 쓴다. symbol별 scaler와의 비교는 하지 않았다.
+- Transformer 파이프라인은 symbol 공통 scaler를 쓰고, symbol별 scaler와 비교하지 않았다(리스크 레이어의 비교는 "추가 옵션" 절).
 - `data/`의 `TQQQ_... copy.csv`는 중복 파일이다(건드리지 않음).
 - GPU 경로와 장시간 학습은 테스트하지 않았다(테스트는 CPU 전용).

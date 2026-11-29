@@ -1,0 +1,9 @@
+ewma | base__ewma
+har | base__har
+harx | base__harx
+hgb | base__hgb
+ens | base__ens
+harnet | base__harnet
+harnet_x | base__harnet_x
+harnet_x (QLIKE loss) | sw_reg__harnet_x
+ens2 | base__ens2
