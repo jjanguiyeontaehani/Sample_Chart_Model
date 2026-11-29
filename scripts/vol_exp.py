@@ -54,7 +54,7 @@ def base_features(df):
     tod = pd.Series(np.ones(len(df))).groupby(pd.Series(day)).cumsum().values - 1
     last = np.r_[day[1:] != day[:-1], True]
     F = {'r': r, 'absr': np.log(np.abs(r) + 1e-5), 'first': first.astype(float), 'tod': tod, 'last': last.astype(float),
-         'dow': ny.dt.dayofweek.values.astype(float)}
+         'dow': ny.dt.day_of_week.values.astype(float)}
     for k in (1, 7, 14, 30, 35, 147):
         F[f'lrv{k}'] = 0.5 * np.log(roll_sum(r ** 2, k) + EPS)
     pk = np.log(df['high'].values / df['low'].values) ** 2 / (4 * np.log(2))
@@ -188,7 +188,7 @@ def vol_metrics(P, S, offs, sp='test'):
         c = np.nanmean(S['val']['RV2'][:, j] / np.exp(2 * P['val'][:, j]))  # val-calibrated variance scale
         f2 = c * np.exp(2 * p[m]); rv2 = S[sp]['RV2'][m, j] + EPS
         ql = np.mean(rv2 / f2 - np.log(rv2 / f2) - 1)
-        ics, f1s = [], []
+        ics = []
         ytrue_c = np.zeros(m.sum(), int); ypred_c = np.zeros(m.sum(), int)
         sy = S[sp]['sym'][m]
         for k in np.unique(sy):
@@ -309,7 +309,6 @@ def main():
                     for i in range(len(SYMS))}
         mu = np.nanmean(S['train']['X'], 0); sd = np.nanstd(S['train']['X'], 0) + 1e-6
         sd[[c.startswith('sym_') for c in cols]] = 1; mu[[c.startswith('sym_') for c in cols]] = 0
-        Pall = {}
 
         def record(name, P, extra=None):
             rec = {'task': a.task, 'feats': a.feats, 'fold': fold, 'model': name, 'tag': a.tag}

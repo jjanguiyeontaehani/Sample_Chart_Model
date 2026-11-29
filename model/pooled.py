@@ -22,7 +22,7 @@ import glob
 import importlib.util
 import os
 import sys
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, Sequence, Tuple
 
 import numpy as np
 import pandas as pd

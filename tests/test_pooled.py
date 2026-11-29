@@ -4,7 +4,6 @@ import os
 import sys
 
 import numpy as np
-import pandas as pd
 import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
