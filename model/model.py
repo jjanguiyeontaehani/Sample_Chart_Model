@@ -207,6 +207,8 @@ def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
 
     freqs_cis_reshaped = freqs_cis[:, :seq_len, :].unsqueeze(1)  # (1, 1, T, D/2), broadcast over B and H
 
+    orig_dtype = x.dtype
+    x = x.float()  # view_as_complex rejects bf16 (autocast); rotate in fp32 and cast back
     real = x[..., :dim_head // 2]
     imag = x[..., dim_head // 2:]
 
@@ -217,8 +219,9 @@ def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     x_rotated_real = x_rotated_complex.real
     x_rotated_imag = x_rotated_complex.imag
 
-    return torch.cat((x_rotated_real, x_rotated_imag), dim=-1)
-    
+    return torch.cat((x_rotated_real, x_rotated_imag), dim=-1).to(orig_dtype)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
