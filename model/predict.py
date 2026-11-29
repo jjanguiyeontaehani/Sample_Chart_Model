@@ -4,6 +4,8 @@ Uses exactly the same preprocessing as training/evaluation (``preprocessing.prep
 + the checkpoint's train-fitted ``Preprocessor``); nothing is refit on the input data.
 
     python model/predict.py --checkpoint checkpoints/model.pt --data data/AAPL_1h_....csv
+    # + volatility forecast and recommended exposure from the risk layer (model/risk.py; no orders):
+    python model/predict.py --checkpoint ... --data ... --risk-model checkpoints/risk --risk-symbol AAPL
 """
 
 from __future__ import annotations
@@ -63,14 +65,29 @@ def predict_latest(model, config, preprocessor, df: pd.DataFrame, symbol: str = 
     }
 
 
+def risk_section(model_dir: str, symbol: str, data_dir: Optional[str] = None) -> Dict[str, Any]:
+    """Latest vol forecast + recommended exposure for ``symbol`` from the risk layer (see model/risk.py)."""
+    import os
+    import risk
+    fc = risk.VolForecaster.load(os.path.join(model_dir, "forecaster.pkl"))
+    pp = os.path.join(model_dir, "policy.json")
+    pol = risk.OverlayConfig.from_dict(json.load(open(pp))) if os.path.exists(pp) else risk.DEFAULT_POLICY
+    return risk.predict_latest(fc, pol, symbol, risk.load_bars(symbol, data_dir or risk.DEFAULT_DATA_DIR))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser = argparse.ArgumentParser(description="Predict from the latest window of a chart CSV.")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--data", required=True)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--risk-model", default=None, help="risk layer dir from `python -m model.risk fit`")
+    parser.add_argument("--risk-symbol", default=None, help="symbol for the risk layer (reads its Alpaca 1h cache)")
+    parser.add_argument("--risk-data-dir", default=None)
     args = parser.parse_args(argv)
     model, config, preprocessor = load_checkpoint(args.checkpoint, device=args.device)
     result = predict_latest(model, config, preprocessor, read_price_csv(args.data, config), symbol=args.data)
+    if args.risk_model:
+        result["risk"] = risk_section(args.risk_model, args.risk_symbol, args.risk_data_dir)
     print(json.dumps(result, indent=2))
     return result
 
