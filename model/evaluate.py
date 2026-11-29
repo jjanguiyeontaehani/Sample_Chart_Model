@@ -24,6 +24,10 @@ from sklearn.metrics import confusion_matrix, f1_score, precision_recall_fscore_
 from torch.utils.data import ConcatDataset
 
 from model import FocalLoss, ModelConfig, TransformerModel, precompute_freqs_cis
+from preprocessing import Preprocessor
+
+# Checkpoint layout version. v2 = log-return targets + Preprocessor (scaler) embedded.
+CHECKPOINT_FORMAT_VERSION = 2
 
 
 # ---------------------------------------------------------------------------
@@ -281,6 +285,21 @@ def compute_train_mean_drift(train_targets: np.ndarray) -> np.ndarray:
     return np.mean(arr, axis=0)
 
 
+def _offset_columns(offsets: Sequence[int], width: int) -> Dict[int, int]:
+    """Map each offset to its column in a ``(N, width)`` target array.
+
+    Preferred layout (P3): one column per configured offset, in sorted order
+    (``width == len(offsets)``). Legacy layout (P1): column ``h - 1`` for horizon ``h``
+    (``width >= max(offsets)``). Both coincide when offsets are ``[1..width]``.
+    """
+    sorted_offsets = sorted(int(h) for h in offsets)
+    if width == len(sorted_offsets):
+        return {h: i for i, h in enumerate(sorted_offsets)}
+    if sorted_offsets and max(sorted_offsets) <= width:
+        return {h: h - 1 for h in sorted_offsets}
+    raise ValueError(f"offsets {sorted_offsets} incompatible with target width {width}")
+
+
 def compute_regression_metrics(
     y_true: np.ndarray,
     y_pred: np.ndarray,
@@ -290,8 +309,9 @@ def compute_regression_metrics(
 ) -> Dict[str, Any]:
     """Compute per-offset and aggregate regression, naive baseline, and directional metrics.
 
-    ``y_true`` and ``y_pred`` are normalized future close ratios ``close[t+h] / close[t]``
-    of shape ``(N, max_offset)`` (or ``(N,)`` for single-offset ``[1]``).
+    ``y_true`` and ``y_pred`` are future close ratios ``close[t+h] / close[t]`` (i.e.
+    ``exp(log_return)``) of shape ``(N, len(offsets))`` with columns in sorted-offset order,
+    or legacy ``(N, max_offset)`` with column ``h - 1`` (see ``_offset_columns``).
     Persistence baseline predicts ``1.0`` (future close == last close).
     Directional accuracy compares ``(y_pred > 1.0)`` against ``(y_true > 1.0)``.
     """
@@ -305,10 +325,9 @@ def compute_regression_metrics(
         raise ValueError(f"y_true shape {true_arr.shape} != y_pred shape {pred_arr.shape}")
 
     sorted_offsets = sorted(int(h) for h in offsets)
-    if not sorted_offsets or max(sorted_offsets) > true_arr.shape[1]:
-        raise ValueError(
-            f"offsets {sorted_offsets} incompatible with target width {true_arr.shape[1]}"
-        )
+    if not sorted_offsets:
+        raise ValueError("offsets must not be empty")
+    col_of = _offset_columns(sorted_offsets, true_arr.shape[1])
 
     drift_arr: Optional[np.ndarray] = None
     if drift_pred is not None:
@@ -325,7 +344,7 @@ def compute_regression_metrics(
     per_offset: Dict[str, Dict[str, Any]] = {}
 
     for h in sorted_offsets:
-        col = h - 1
+        col = col_of[h]
         t = true_arr[:, col]
         p = pred_arr[:, col]
 
@@ -377,7 +396,7 @@ def compute_regression_metrics(
         per_offset[str(h)] = entry
 
     # Aggregate across configured offsets
-    sel_cols = [h - 1 for h in sorted_offsets]
+    sel_cols = [col_of[h] for h in sorted_offsets]
     t_sel = true_arr[:, sel_cols]
     p_sel = pred_arr[:, sel_cols]
 
@@ -677,21 +696,33 @@ def evaluate_model(
     split_name: str = "eval",
     train_mean_returns: Optional[np.ndarray] = None,
     print_report: bool = True,
+    preprocessor: Optional[Preprocessor] = None,
 ) -> Dict[str, Any]:
     """Run full evaluation of ``model`` on ``dataloader``.
 
     Computes loss, per-offset & aggregate regression metrics vs persistence & drift
     baselines, directional accuracy vs always-up & majority-class baselines, full
     3-class & non-hold classification metrics, and backtest vs buy-and-hold.
+
+    The model predicts normalized log returns; losses are reported in that (training)
+    space, while regression metrics are computed on price ratios
+    ``exp(z * train_std_k)`` so persistence (= log return 0 = ratio 1), skill score and
+    directional accuracy keep their P1 meaning. ``preprocessor`` defaults to the one
+    attached to ``dataloader.dataset``; without one, unit scaling is assumed.
     """
     model.eval()
     device = config.device
     if freqs_cis is None:
         freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=device)
 
-    input_target_idx = config.all_cols.index(config.target_cols[0])
+    if preprocessor is None:
+        preprocessor = _resolve_dataloader_preprocessor(dataloader)
+    if preprocessor is None:
+        preprocessor = Preprocessor.identity(config)
+    offsets = [int(k) for k in config.future_offset]
     signal_loss_fn = FocalLoss(
-        alpha=torch.tensor(config.signal_loss_weights, dtype=torch.float32, device=device)
+        alpha=torch.tensor(preprocessor.signal_class_weights, dtype=torch.float32, device=device),
+        gamma=getattr(config, "focal_gamma", 2.0),
     )
 
     pred_prices_list: List[np.ndarray] = []
@@ -747,17 +778,24 @@ def evaluate_model(
             true_signals_list.append(y_signal.reshape(-1).detach().cpu().numpy())
             pred_changes_list.append(out_changes.reshape(-1).detach().cpu().numpy())
             true_changes_list.append(y_change.reshape(-1).detach().cpu().numpy())
-            close_windows_list.append(inputs[0][:, :, input_target_idx].detach().cpu().numpy())
+            if "close_window" in batch:
+                close_windows_list.append(batch["close_window"].detach().cpu().numpy().astype(np.float64))
+            else:
+                # synthetic batches without raw closes: flat price -> drift == persistence, no trades
+                close_windows_list.append(np.ones((bsz, inputs[0].shape[1]), dtype=np.float64))
 
     if total_samples == 0:
         raise ValueError(f"Evaluation dataloader for split '{split_name}' yielded 0 samples")
 
-    pred_prices = np.concatenate(pred_prices_list, axis=0)
-    true_prices = np.concatenate(true_prices_list, axis=0)
+    # normalized log returns -> log returns -> price ratios close[t+k]/close[t]
+    pred_log = preprocessor.denormalize_price(np.concatenate(pred_prices_list, axis=0).astype(np.float64))
+    true_log = preprocessor.denormalize_price(np.concatenate(true_prices_list, axis=0).astype(np.float64))
+    pred_prices = np.exp(pred_log)
+    true_prices = np.exp(true_log)
     pred_signals = np.concatenate(pred_signals_list, axis=0).astype(np.int64)
     true_signals = np.concatenate(true_signals_list, axis=0).astype(np.int64)
-    pred_changes = np.concatenate(pred_changes_list, axis=0)
-    true_changes = np.concatenate(true_changes_list, axis=0)
+    pred_changes_log = preprocessor.denormalize_change(np.concatenate(pred_changes_list, axis=0).astype(np.float64))
+    true_changes_log = preprocessor.denormalize_change(np.concatenate(true_changes_list, axis=0).astype(np.float64))
     close_windows = np.concatenate(close_windows_list, axis=0)
 
     if train_mean_returns is not None:
@@ -766,13 +804,14 @@ def evaluate_model(
         )
         drift_source = "train_mean"
     else:
-        drift_pred = compute_window_drift_predictions(close_windows, config.future_offset)
+        full = compute_window_drift_predictions(close_windows, offsets)
+        drift_pred = full[:, [k - 1 for k in offsets]]
         drift_source = "window_drift"
 
     regression = compute_regression_metrics(
         y_true=true_prices,
         y_pred=pred_prices,
-        offsets=config.future_offset,
+        offsets=offsets,
         error_threshold=config.error_threshold,
         drift_pred=drift_pred,
     )
@@ -812,8 +851,22 @@ def evaluate_model(
             transaction_cost=tc,
         )
 
-    change_mse = float(np.mean((pred_changes - true_changes) ** 2))
-    change_mae = float(np.mean(np.abs(pred_changes - true_changes)))
+    # change head = triple-barrier outcome: metrics on the tb_return ratio and on its log
+    pred_change_ratio = np.exp(pred_changes_log)
+    true_change_ratio = np.exp(true_changes_log)
+    change_mse = float(np.mean((pred_change_ratio - true_change_ratio) ** 2))
+    change_mae = float(np.mean(np.abs(pred_change_ratio - true_change_ratio)))
+    change_log_mse = float(np.mean((pred_changes_log - true_changes_log) ** 2))
+    change_persist_log_mse = float(np.mean(true_changes_log ** 2))
+
+    # log-return-space skill per offset (persistence = 0 log return), the space the loss lives in
+    for i, k in enumerate(offsets):
+        mse_log = float(np.mean((pred_log[:, i] - true_log[:, i]) ** 2))
+        persist_log = float(np.mean(true_log[:, i] ** 2))
+        entry = regression["per_offset"][str(k)]
+        entry["log_mse"] = mse_log
+        entry["log_persistence_mse"] = persist_log
+        entry["log_skill_score"] = _safe_skill_score(mse_log, persist_log)
 
     loss_summary = {
         "total": float(weighted_total_loss / total_samples),
@@ -822,6 +875,9 @@ def evaluate_model(
         "change": float(weighted_change_loss / total_samples),
         "change_mse": change_mse,
         "change_mae": change_mae,
+        "change_log_mse": change_log_mse,
+        "change_skill_score_vs_zero": _safe_skill_score(change_log_mse, change_persist_log_mse),
+        "space": "normalized_log_return",
     }
 
     agg = regression["aggregate"]
@@ -872,7 +928,7 @@ def evaluate_model(
         },
     }
 
-    # Full-horizon arrays (1..max_offset) for legacy validate_model / TensorBoard compatibility
+    # Per-offset arrays (one column per config.future_offset) for validate_model / TensorBoard
     signed_ratio_all = (pred_prices - true_prices) / (true_prices + 1e-6)
     abs_ratio_all = np.abs(signed_ratio_all)
     legacy_arrays = {
@@ -898,6 +954,13 @@ def evaluate_model(
         print(format_evaluation_report(result))
 
     return result
+
+
+def _resolve_dataloader_preprocessor(dataloader: Any) -> Optional[Preprocessor]:
+    ds = getattr(dataloader, "dataset", None)
+    if isinstance(ds, ConcatDataset):
+        ds = ds.datasets[0] if ds.datasets else None
+    return getattr(ds, "preprocessor", None)
 
 
 def format_evaluation_report(result: Dict[str, Any]) -> str:
@@ -1074,15 +1137,28 @@ def save_checkpoint(
     model: torch.nn.Module,
     config: ModelConfig,
     checkpoint_path: str,
+    preprocessor: Optional[Preprocessor] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Save model state_dict and ModelConfig fields to ``checkpoint_path``."""
+    """Save a self-describing checkpoint: weights + config + fitted preprocessor + feature list.
+
+    ``preprocessor`` is required unless the model's dataloader carried none (it then must be
+    passed explicitly); a checkpoint without the train-fitted scaler could not be evaluated
+    or used for prediction correctly.
+    """
+    if preprocessor is None:
+        raise ValueError("save_checkpoint requires the train-fitted preprocessor (scaler)")
+    preprocessor.check_compatible(config)
     parent = os.path.dirname(checkpoint_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     payload: Dict[str, Any] = {
+        "format_version": CHECKPOINT_FORMAT_VERSION,
         "model_state_dict": model.state_dict(),
         "config": dataclasses.asdict(config),
+        "feature_cols": list(config.feature_cols),
+        "future_offset": list(config.future_offset),
+        "preprocessor": preprocessor.to_dict(),
     }
     if extra:
         payload["extra"] = extra
@@ -1095,45 +1171,48 @@ def _config_from_dict(cfg_dict: Dict[str, Any], device: Optional[str] = None) ->
     filtered = {k: v for k, v in cfg_dict.items() if k in valid_fields}
     if device is not None:
         filtered["device"] = device
-    # Keep signal_loss_weights from double-normalizing if saved after __post_init__
-    saved_sw = filtered.get("signal_loss_weights")
-    cfg = ModelConfig(**filtered)
-    if saved_sw is not None:
-        cfg.signal_loss_weights = list(saved_sw)
-    return cfg
+    return ModelConfig(**filtered)
 
 
 def load_checkpoint(
     checkpoint_path: str,
-    config: Optional[ModelConfig] = None,
     device: Optional[str] = None,
-) -> Tuple[TransformerModel, ModelConfig]:
-    """Load a saved checkpoint (either structured dict or raw state_dict)."""
-    target_device = device or (config.device if config is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+) -> Tuple[TransformerModel, ModelConfig, Preprocessor]:
+    """Load a v2 checkpoint -> ``(model, config, preprocessor)``.
+
+    Older checkpoints (raw state_dict or P1 dicts without ``format_version``) are rejected:
+    they predicted clamped price ratios from raw-price inputs and cannot be reused.
+    """
+    target_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     payload = torch.load(checkpoint_path, map_location=target_device, weights_only=False)
 
-    if isinstance(payload, dict) and "model_state_dict" in payload:
-        state_dict = payload["model_state_dict"]
-        if config is None:
-            if "config" not in payload:
-                raise ValueError("Checkpoint has no embedded config; pass config explicitly.")
-            config = _config_from_dict(payload["config"], device=target_device)
-    else:
-        if config is None:
-            raise ValueError("Raw state_dict checkpoint requires config to be provided.")
-        state_dict = payload
+    version = payload.get("format_version") if isinstance(payload, dict) else None
+    if version != CHECKPOINT_FORMAT_VERSION:
+        raise ValueError(
+            f"Unsupported checkpoint {checkpoint_path!r} (format_version={version!r}, expected "
+            f"{CHECKPOINT_FORMAT_VERSION}). Checkpoints from before the P2/P3 change used raw-price "
+            "inputs and clamped price-ratio outputs and are incompatible; retrain to create a new one."
+        )
+    for key in ("model_state_dict", "config", "preprocessor", "feature_cols"):
+        if key not in payload:
+            raise ValueError(f"Checkpoint {checkpoint_path!r} is missing {key!r}")
+
+    config = _config_from_dict(payload["config"], device=target_device)
+    preprocessor = Preprocessor.from_dict(payload["preprocessor"])
+    if list(payload["feature_cols"]) != list(config.feature_cols):
+        raise ValueError("Checkpoint feature_cols disagree with its embedded config")
+    preprocessor.check_compatible(config)
 
     model = TransformerModel(config)
-    model.load_state_dict(state_dict)
+    model.load_state_dict(payload["model_state_dict"])
     model.to(target_device)
     model.eval()
-    return model, config
+    return model, config, preprocessor
 
 
 def evaluate_checkpoint(
     checkpoint_path: str,
     dataloader: Any,
-    config: Optional[ModelConfig] = None,
     device: Optional[str] = None,
     split_name: str = "test",
     train_mean_returns: Optional[np.ndarray] = None,
@@ -1142,7 +1221,7 @@ def evaluate_checkpoint(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Load a saved checkpoint and run full evaluation (+ optional JSONL logging)."""
-    model, resolved_config = load_checkpoint(checkpoint_path, config=config, device=device)
+    model, resolved_config, preprocessor = load_checkpoint(checkpoint_path, device=device)
     result = evaluate_model(
         model=model,
         dataloader=dataloader,
@@ -1150,6 +1229,7 @@ def evaluate_checkpoint(
         split_name=split_name,
         train_mean_returns=train_mean_returns,
         print_report=print_report,
+        preprocessor=preprocessor,  # always the checkpoint's train-fitted scaler
     )
     if log_path:
         meta = dict(metadata or {})
@@ -1175,17 +1255,27 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     from train import load_multiscale_stock_data
 
     args = _parse_args(argv)
-    model, cfg = load_checkpoint(args.checkpoint, device=args.device)
+    model, cfg, preprocessor = load_checkpoint(args.checkpoint, device=args.device)
     if args.split_mode is not None:
         cfg.split_mode = args.split_mode
 
+    # Reuse the checkpoint's scaler: nothing is refit on the evaluation data.
     train_dl, val_dl, test_dl = load_multiscale_stock_data(
         hourly_paths=args.data,
         daily_paths=[None] * len(args.data),
         config=cfg,
+        preprocessed_dir=None,
+        preprocessor=preprocessor,
     )
     split_map = {"train": train_dl, "val": val_dl, "test": test_dl}
-    result = evaluate_model(model=model, dataloader=split_map[args.split], config=cfg, split_name=args.split)
+    result = evaluate_model(
+        model=model,
+        dataloader=split_map[args.split],
+        config=cfg,
+        split_name=args.split,
+        train_mean_returns=np.asarray(preprocessor.train_mean_ratio, dtype=np.float64),
+        preprocessor=preprocessor,
+    )
     if not args.no_log and args.log_path:
         record = build_run_log_record(
             result, cfg, split_name=args.split, metadata={"checkpoint_path": args.checkpoint}

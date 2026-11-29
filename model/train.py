@@ -1,8 +1,6 @@
 import os
+import json
 import time
-import math
-import csv
-from math import floor
 import pandas as pd
 import numpy as np
 import torch
@@ -23,324 +21,220 @@ from evaluate import (
     compute_chronological_splits,
     compute_cumulative_return_with_position,
     evaluate_model,
+    save_checkpoint,
+)
+from preprocessing import (
+    Preprocessor,
+    SeriesData,
+    most_volatile_window_start,
+    prepare_series,
+    price_log_returns,
+    read_price_csv,
+    sample_decision_bars,
+    valid_sample_mask,
 )
 config = ModelConfig()
 
 def collate_fn_global(batch, config):
-    h, d, y_price, y_signal, y_change = zip(*batch)
-
+    """Stack dataset items. Items are (h, d, y_price, y_signal, y_change[, close_window])."""
+    columns = list(zip(*batch))
+    h, d, y_price, y_signal, y_change = columns[:5]
 
     h = pad_sequence(h, batch_first=True, padding_value=float(config.pad_token_id))
     d = pad_sequence(d, batch_first=True, padding_value=float(config.pad_token_id))
-    y_price = pad_sequence(y_price, batch_first=True, padding_value=float(config.pad_token_id))
-    y_signal = pad_sequence(y_signal, batch_first=True, padding_value=float(config.pad_token_id))
-    y_change = pad_sequence(y_change, batch_first=True, padding_value=float(config.pad_token_id))
+    y_price = torch.stack(y_price)
+    y_signal = torch.stack(y_signal)
+    y_change = torch.stack(y_change)
 
-    is_positive = (y_price > 1).float()
     input_tensors = [h, d]
-    
+
     attention_mask = create_attention_mask(h, float(config.pad_token_id))
 
-    return {
+    out = {
         'input': input_tensors,
         'labels': {
             'price': y_price,
             'signal': y_signal,
             'change': y_change
         },
-        'is_positive': is_positive,
         'attention_mask': attention_mask
     }
+    if len(columns) > 5:
+        # raw close of each input window (not a model input): drift baseline + backtest
+        out['close_window'] = torch.stack(columns[5])
+    return out
 
 class PreprocessedMultiScaleStockDataset(Dataset):
-    def __init__(self, hourly_path, daily_path, config, symbol=None, bar_offset=0):
+    """Windows over one symbol's split slice.
+
+    Inputs are train-fitted, scaled stationary features (``Preprocessor.transform_features``);
+    targets are normalized log returns per offset, the triple-barrier label and normalized
+    ``log(tb_return)``. Samples whose barrier outcome is unknown (series tail) are skipped.
+    Daily data is not supported (the model only consumes the hourly window).
+    """
+
+    def __init__(self, series: SeriesData, config, preprocessor: Preprocessor, symbol=None, bar_offset=None):
+        preprocessor.check_compatible(config)
         self.config = config
-        self.all_cols = config.all_cols
-        self.feature_cols = config.feature_cols
-        self.target_cols = config.target_cols
-        self.target_val_idx = config.all_cols.index(config.target_cols[0])
+        self.preprocessor = preprocessor
         self.window_size = config.window_size
-        self.future_offset = config.future_offset
-        self.hourly_path = hourly_path
-        self.daily_path = daily_path
-        self.symbol = symbol
-        self.bar_offset = int(bar_offset)
+        self.future_offset = list(config.future_offset)
+        self.symbol = symbol or series.symbol
+        # raw CSV row index of local row 0 (warm-up rows + split start [+ val clip start])
+        self.bar_offset = int(series.warmup_dropped if bar_offset is None else bar_offset)
+        self.series = series
 
-        self.hourly_np = np.load(hourly_path, mmap_mode='r')
-        if daily_path and os.path.exists(daily_path):
-            self.daily_np = np.load(daily_path, mmap_mode='r')
-        else:
-            self.daily_np = None
+        bars = sample_decision_bars(len(series), self.window_size, self.future_offset)
+        bars = bars[valid_sample_mask(series, bars)]
+        self.decision_bars = bars
 
-        self.hourly_index = pd.to_datetime(self.hourly_np[:, 0], unit='s')
-        
-        if self.daily_np is not None:
-             self.daily_index = pd.to_datetime(self.daily_np[:, 0], unit='s')
-        else:
-             self.daily_index = None
-
-        self.samples = self._build_samples()
+        self.features = preprocessor.transform_features(series.features)  # (N, F) float32
+        self.close = series.close.astype(np.float32)
+        log_ret = price_log_returns(series.close, bars, self.future_offset)
+        self.price_targets = preprocessor.normalize_price(log_ret).astype(np.float32)  # (S, K)
+        self.signal_targets = series.labels[bars].astype(np.float32)  # (S,)
+        self.change_targets = preprocessor.normalize_change(series.tb_log_return[bars]).astype(np.float32)
 
     def get_sample_bar_indices(self, idx):
         """Return global raw-bar index arrays (input_window_indices, future_target_indices)."""
-        h_indices, _, future_indices = self.samples[idx]
+        t = int(self.decision_bars[idx])
+        h_indices = np.arange(t - self.window_size + 1, t + 1)
+        future_indices = np.arange(t + 1, t + 1 + max(self.future_offset))
         return h_indices + self.bar_offset, future_indices + self.bar_offset
 
-    def _build_samples(self):
-        samples = []
-        if self.daily_np is not None:
-            daily_index_map = {date.normalize(): i for i, date in enumerate(self.daily_index)}
-        else:
-            daily_index_map = None
-
-        for h_start in range(len(self.hourly_np) - self.window_size - max(self.future_offset)):
-            h_range = np.arange(h_start, h_start + self.window_size)
-            
-            date_only = pd.to_datetime(self.hourly_np[h_start + self.window_size - 1, 0], unit='s').normalize()
-            d_range = None
-            
-            if daily_index_map is not None and date_only in daily_index_map:
-                d_end_idx = daily_index_map[date_only]
-                d_range = np.arange(d_end_idx - self.window_size, d_end_idx)
-
-                if not all(pd.to_datetime(self.daily_np[i, 0], unit='s').normalize() in daily_index_map for i in d_range):
-                    continue
-            
-            future_indices = np.arange(h_start + self.window_size, h_start + self.window_size + max(self.future_offset))
-            samples.append((h_range, d_range, future_indices))
-        return samples
-
     def __len__(self):
-        return len(self.samples)
+        return len(self.decision_bars)
 
     def __getitem__(self, idx):
-        h_indices, d_indices, future_indices = self.samples[idx]
+        t = int(self.decision_bars[idx])
+        lo = t - self.window_size + 1
+        h = torch.from_numpy(self.features[lo:t + 1])
+        d = torch.empty((0, self.features.shape[1]), dtype=torch.float32)
+        return (
+            h,
+            d,
+            torch.from_numpy(self.price_targets[idx]),
+            torch.tensor([self.signal_targets[idx]], dtype=torch.float32),
+            torch.tensor([self.change_targets[idx]], dtype=torch.float32),
+            torch.from_numpy(self.close[lo:t + 1]),
+        )
 
-        exclude_indices = []
-        for i, col in enumerate(self.target_cols):
-            if i != 0:
-                exclude_indices.append(self.all_cols.index(col))
 
-        h_data = self.hourly_np[h_indices, 1:]
-        h_data = np.delete(h_data, exclude_indices, axis=1)
-        
-        if d_indices is not None and self.daily_np is not None:
-            d_data = self.daily_np[d_indices, 1:]
-            d_data = np.delete(d_data, exclude_indices, axis=1)
-        else:
-            d_data = np.empty((0, len(self.feature_cols)), dtype=np.float32)
+def _clip_most_volatile(series: SeriesData, period: int) -> SeriesData:
+    """Keep the ``period``-bar window with the largest close log-return std (val/test clip)."""
+    if period <= 0 or len(series) <= period + 1:
+        return series
+    start = most_volatile_window_start(series.close, period)
+    print(f"  clipping to most volatile {period} bars starting at local row {start}")
+    return series.slice(slice(start, start + period + 1))
 
-        h_data_tensor = torch.from_numpy(np.asarray(h_data, dtype=np.float32))
-        d_data_tensor = torch.from_numpy(np.asarray(d_data, dtype=np.float32))
-        
-        norm_val = h_data_tensor[-1, self.target_val_idx].item()
-        
-        h_data_tensor = torch.cat([h_data_tensor, h_data_tensor[:, self.target_val_idx].unsqueeze(1) / norm_val], dim=1)
-        if d_data_tensor.numel() > 0:
-            d_data_tensor = torch.cat([d_data_tensor, d_data_tensor[:, self.target_val_idx].unsqueeze(1) / norm_val], dim=1)
 
-        targets = []
-        for i, col in enumerate(self.all_cols):
-            if col in self.target_cols:
-                if i == self.target_val_idx:
-                    target_vals = self.hourly_np[future_indices, i + 1] / norm_val # +1 for exclude date
-                    targets.append(target_vals)
-                else:
-                    targets.append([self.hourly_np[h_indices[-1], i + 1]]) # +1 for exclude date
-        
-        targets = [torch.tensor(t, dtype=torch.float32) for t in targets]
-        target_price = targets[0]
-        target_signal = targets[1]
-        target_change = targets[2]
+def resolve_preprocessor(dataloader):
+    """Find the Preprocessor attached to a DataLoader's dataset (None if absent)."""
+    ds = getattr(dataloader, "dataset", None)
+    if isinstance(ds, ConcatDataset):
+        ds = ds.datasets[0] if ds.datasets else None
+    return getattr(ds, "preprocessor", None)
 
-        return h_data_tensor, d_data_tensor, target_price, target_signal, target_change
-    
-def load_multiscale_stock_data(hourly_paths, daily_paths=None, config=None, preprocessed_dir='preprocessed_data'):
+
+def load_multiscale_stock_data(hourly_paths, daily_paths=None, config=None, preprocessed_dir='preprocessed_data',
+                               preprocessor=None):
+    """Build (train, valid, test) DataLoaders.
+
+    Every CSV goes through ``preprocessing.prepare_series`` (shared with evaluate/predict),
+    warm-up rows are dropped *before* splitting, then the split is computed on the
+    remaining rows. The ``Preprocessor`` (feature scaler, target std, class weights) is fit
+    on train-split rows only -- or taken as given (``preprocessor=``, e.g. from a checkpoint)
+    without refitting. It is attached to every dataset (``ds.preprocessor``) and written to
+    ``preprocessed_dir/preprocessor.json`` for inspection.
+    """
     if config is None:
         config = ModelConfig()
-    if daily_paths is None:
-        daily_paths = [None] * len(hourly_paths)
+    if daily_paths is not None and any(p is not None for p in daily_paths):
+        print("WARNING: daily_paths are ignored (the model only consumes hourly windows).")
 
-    def read_file(path):
-        if path is None:
-            return []
-        with open(path, 'r', encoding='utf-8') as f:
-            reader = csv.DictReader(f)
-            all_cols = config.all_cols
-            return [
-                [row['Date']] + [float(row[col]) for col in all_cols]
-                for row in reader if all(row[col] != '' for col in all_cols)
-            ]
+    def load_series(path, sym_name):
+        return prepare_series(read_price_csv(path, config), config, symbol=sym_name)
 
-    def get_stock_area(hourly_data, period, split):
-        # row[0] is 'Date', so feature/target columns are offset by +1.
-        close_col_idx = config.all_cols.index(config.target_cols[0]) + 1
-        closes = [row[close_col_idx] for row in hourly_data]
-        returns = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))]
-        max_vol = -1.0
-        max_start = 0
-        for start in range(len(returns) - period + 1):
-            window = returns[start:start + period]
-            mean = sum(window) / period
-            variance = sum((x - mean) ** 2 for x in window) / period
-            std = math.sqrt(variance)
-            if std > max_vol:
-                max_vol = std
-                max_start = start
-        print(f"extracting {split} data from {hourly_data[max_start][0]} to {hourly_data[max_start + period][0]}")
-        return hourly_data[max_start:max_start + period + 1], max_start
-
-    def rows_to_sorted_np(rows, all_cols_manual):
-        if not rows:
-            return np.empty((0, len(all_cols_manual) + 1), dtype=np.float64)
-        df = pd.DataFrame(rows, columns=['Date'] + all_cols_manual)
-        dt = pd.to_datetime(df['Date'])
-        df['Date'] = ((dt - pd.Timestamp("1970-01-01")) / pd.Timedelta("1s")).to_numpy(dtype=np.float64)
-        return df.sort_values(by='Date').to_numpy(dtype=np.float64)
-
-    os.makedirs(preprocessed_dir, exist_ok=True)
-    all_cols_manual = config.feature_cols.copy()
-    for col in config.target_cols:
-        if col not in all_cols_manual:
-            all_cols_manual.append(col)
-
-    collator = partial(collate_fn_global, config=config)
-    pin_mem = config.device != 'cpu'
     split_mode = getattr(config, 'split_mode', 'chronological')
+    names = ('train', 'valid', 'test')
+    split_series = {name: [] for name in names}  # list of SeriesData per split
 
     if split_mode == 'chronological':
-        split_datasets = {'train': [], 'valid': [], 'test': []}
-        for sym_idx, (h_path, d_path) in enumerate(zip(hourly_paths, daily_paths)):
-            sym_name = (
-                os.path.splitext(os.path.basename(h_path))[0]
-                if h_path is not None
-                else f"symbol_{sym_idx}"
-            )
+        for sym_idx, h_path in enumerate(hourly_paths):
+            sym_name = os.path.splitext(os.path.basename(h_path))[0] if h_path is not None else f"symbol_{sym_idx}"
             print(f"Preprocessing {sym_name} (chronological split)...")
-            hourly_rows = read_file(h_path)
-            daily_rows = read_file(d_path)
-
-            hourly_np = rows_to_sorted_np(hourly_rows, all_cols_manual)
-            daily_np = rows_to_sorted_np(daily_rows, all_cols_manual) if daily_rows else None
-
+            series = load_series(h_path, sym_name)
             spec = compute_chronological_splits(
-                n_bars=len(hourly_np),
+                n_bars=len(series),
                 window_size=config.window_size,
                 future_offset=config.future_offset,
                 barrier_horizon=getattr(config, 'barrier_horizon', 15),
                 embargo_bars=getattr(config, 'embargo_bars', 0),
                 split_ratios=getattr(config, 'split_ratios', (0.7, 0.15, 0.15)),
-                timestamps=hourly_np[:, 0],
+                timestamps=series.timestamps,
                 date_cutoffs=getattr(config, 'split_date_cutoffs', None),
             )
-
-            slices = {
-                'train': spec.train_slice,
-                'valid': spec.val_slice,
-                'test': spec.test_slice,
-            }
-
-            for split, slc in slices.items():
-                split_hourly = hourly_np[slc]
-                bar_offset = slc.start
-                if split != 'train' and config.val_clip_range > 0 and len(split_hourly) > config.val_clip_range + 1:
-                    close_idx_np = config.all_cols.index(config.target_cols[0]) + 1
-                    closes = split_hourly[:, close_idx_np]
-                    log_rets = np.log(closes[1:] / closes[:-1])
-                    period = config.val_clip_range
-                    best_std = -1.0
-                    best_start = 0
-                    for start in range(len(log_rets) - period + 1):
-                        std = float(np.std(log_rets[start:start + period]))
-                        if std > best_std:
-                            best_std = std
-                            best_start = start
-                    split_hourly = split_hourly[best_start:best_start + period + 1]
-                    bar_offset = slc.start + best_start
-
-                hourly_npy_path = os.path.join(preprocessed_dir, f'{sym_name}_{split}_hourly.npy')
-                np.save(hourly_npy_path, split_hourly)
-
-                daily_npy_path = None
-                if daily_np is not None and len(split_hourly) > 0:
-                    max_ts = split_hourly[-1, 0]
-                    split_daily = daily_np[daily_np[:, 0] <= max_ts]
-                    daily_npy_path = os.path.join(preprocessed_dir, f'{sym_name}_{split}_daily.npy')
-                    np.save(daily_npy_path, split_daily)
-
-                ds = PreprocessedMultiScaleStockDataset(
-                    hourly_npy_path, daily_npy_path, config, symbol=sym_name, bar_offset=bar_offset
-                )
-                split_datasets[split].append(ds)
-
-        dataloaders = []
-        for split in ('train', 'valid', 'test'):
-            ds_list = split_datasets[split]
-            combined = ds_list[0] if len(ds_list) == 1 else ConcatDataset(ds_list)
-            dl = DataLoader(
-                combined,
-                batch_size=config.batch_size,
-                shuffle=False,
-                collate_fn=collator,
-                pin_memory=pin_mem,
-            )
-            dataloaders.append(dl)
-
-        train_dl, valid_dl, test_dl = dataloaders
-        return train_dl, valid_dl, test_dl
+            for name, slc in zip(names, (spec.train_slice, spec.val_slice, spec.test_slice)):
+                part = series.slice(slc)
+                if name != 'train':
+                    part = _clip_most_volatile(part, config.val_clip_range)
+                split_series[name].append(part)
 
     elif split_mode == 'cross_symbol':
         if len(hourly_paths) != 3:
             raise ValueError(
                 f"cross_symbol split_mode expects 3 hourly_paths [train, valid, test], got {len(hourly_paths)}"
             )
-        dataloaders = []
-        for i, (h_path, d_path) in enumerate(zip(hourly_paths, daily_paths)):
-            split = ['train', 'valid', 'test'][i]
-            sym_name = (
-                os.path.splitext(os.path.basename(h_path))[0]
-                if h_path is not None
-                else split
-            )
-            hourly_npy_path = os.path.join(preprocessed_dir, f'{split}_hourly.npy')
-            daily_npy_path = os.path.join(preprocessed_dir, f'{split}_daily.npy')
-
-            print(f"Preprocessing {split} data (cross-symbol generalization mode: {sym_name})...")
-            hourly_data_list = read_file(h_path)
-            daily_data_list = read_file(d_path)
-
-            bar_offset = 0
-            if i > 0 and config.val_clip_range > 0:
-                hourly_data_list, bar_offset = get_stock_area(hourly_data_list, config.val_clip_range, split)
-
-            hourly_np = rows_to_sorted_np(hourly_data_list, all_cols_manual)
-            daily_np = rows_to_sorted_np(daily_data_list, all_cols_manual) if daily_data_list else None
-
-            np.save(hourly_npy_path, hourly_np)
-            if daily_np is not None:
-                np.save(daily_npy_path, daily_np)
-            else:
-                daily_npy_path = None
-
-            dataset = PreprocessedMultiScaleStockDataset(
-                hourly_npy_path, daily_npy_path, config, symbol=sym_name, bar_offset=bar_offset
-            )
-            dl = DataLoader(
-                dataset,
-                batch_size=config.batch_size,
-                shuffle=False,
-                collate_fn=collator,
-                pin_memory=pin_mem,
-            )
-            dataloaders.append(dl)
-
-        train_dl, valid_dl, test_dl = dataloaders
-        return train_dl, valid_dl, test_dl
-
+        for name, h_path in zip(names, hourly_paths):
+            sym_name = os.path.splitext(os.path.basename(h_path))[0] if h_path is not None else name
+            print(f"Preprocessing {name} data (cross-symbol generalization mode: {sym_name})...")
+            part = load_series(h_path, sym_name)
+            if name != 'train':
+                part = _clip_most_volatile(part, config.val_clip_range)
+            split_series[name].append(part)
     else:
         raise ValueError(f"Unsupported split_mode: {split_mode!r}")
 
-def train_model(model, train_dataloader, validation_dataloader, test_dataloader, config, writer=None):
+    if preprocessor is None:
+        # Fit ONLY on train-split rows (one global scaler across symbols; see README).
+        preprocessor = Preprocessor.fit(split_series['train'], config)
+    else:
+        preprocessor.check_compatible(config)
+
+    if preprocessed_dir:
+        os.makedirs(preprocessed_dir, exist_ok=True)
+        with open(os.path.join(preprocessed_dir, 'preprocessor.json'), 'w', encoding='utf-8') as f:
+            json.dump(preprocessor.to_dict(), f, indent=2)
+
+    collator = partial(collate_fn_global, config=config)
+    pin_mem = config.device != 'cpu'
+    dataloaders = []
+    for name in names:
+        ds_list = [PreprocessedMultiScaleStockDataset(s, config, preprocessor) for s in split_series[name]]
+        combined = ds_list[0] if len(ds_list) == 1 else ConcatDataset(ds_list)
+        dataloaders.append(DataLoader(
+            combined,
+            batch_size=config.batch_size,
+            # windows are independent samples -> shuffle train only; val/test stay in time
+            # order (the per-symbol backtest relies on it)
+            shuffle=(name == 'train'),
+            collate_fn=collator,
+            pin_memory=pin_mem,
+        ))
+
+    train_dl, valid_dl, test_dl = dataloaders
+    return train_dl, valid_dl, test_dl
+
+def train_model(model, train_dataloader, validation_dataloader, test_dataloader, config, writer=None,
+                preprocessor=None):
+    """Train with per-batch optimizer steps; evaluate val/test; optionally save a checkpoint.
+
+    ``preprocessor`` defaults to the one attached to ``train_dataloader.dataset``; plain
+    lists of batches (tests) fall back to ``Preprocessor.identity``.
+    """
+    if preprocessor is None:
+        preprocessor = resolve_preprocessor(train_dataloader) or Preprocessor.identity(config)
     startTime = time.time()
     avg_loss = 0.0
     trainLossHistory = []
@@ -352,17 +246,16 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
     scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.7, patience=15, min_lr= config.min_learning_rate)
     freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=config.device)
 
-    signal_loss_fn = FocalLoss(alpha=torch.tensor(config.signal_loss_weights, dtype=torch.float32).to(config.device))
-
-
-    train_price_sum = None
-    train_price_count = 0
+    # class weights were fit on the train split only (Preprocessor.fit)
+    signal_loss_fn = FocalLoss(
+        alpha=torch.tensor(preprocessor.signal_class_weights, dtype=torch.float32, device=config.device),
+        gamma=getattr(config, 'focal_gamma', 2.0),
+    )
 
     for epoch in range(config.epoch):
         epochStartTime = time.time()
         epoch_loss = 0.0
         batch_count = 0
-        collect_train_mean = (epoch == config.epoch - 1)
 
         for i, batch in enumerate(train_dataloader):
             input = [x.to(config.device, dtype=torch.float32) for x in batch['input']]
@@ -372,28 +265,19 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             labels['change'] = labels['change'].to(config.device, dtype=torch.float32)
             attention_mask = batch['attention_mask'].to(config.device, dtype=torch.bool)
 
-            if collect_train_mean:
-                y_p_cpu = labels['price'].detach().cpu().numpy().astype(np.float64)
-                if y_p_cpu.ndim == 1:
-                    y_p_cpu = y_p_cpu[:, None]
-                if train_price_sum is None:
-                    train_price_sum = y_p_cpu.sum(axis=0)
-                else:
-                    train_price_sum += y_p_cpu.sum(axis=0)
-                train_price_count += y_p_cpu.shape[0]
-
             # attention_mask is intentionally NOT passed (same as validate_model): every window
             # is a fixed-length slice of past bars (no padding) and targets lie strictly after
             # the window, so bidirectional attention inside the window leaks no future data.
             # If you enable it, pass it in validate_model too to keep train/eval consistent.
             out_prices, out_signal, out_change = model(input, freqs_cis=freqs_cis)
+            # All regression targets are normalized log returns (train-split std per offset),
+            # so MSE weighs every horizon and the change head on a comparable scale.
             price_loss = F.mse_loss(
                 out_prices.view(-1),
                 labels['price'].view(-1),
                 reduction='mean'
             )
 
-            class_weights = torch.tensor(config.signal_loss_weights, dtype=torch.float32).to(config.device)
             mapped_signals = labels['signal'] + 1
             # signal_loss = F.cross_entropy(
             #     out_signal,
@@ -422,7 +306,8 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         avg_loss = epoch_loss / batch_count
         trainLossHistory.append(avg_loss)
 
-        val_loss, val_acc, val_acc_ud, val_accuracies, error_ratios, error_trends, earning_rate, f1_value = validate_model(model, validation_dataloader, freqs_cis, config)
+        val_loss, val_acc, val_acc_ud, val_accuracies, error_ratios, error_trends, earning_rate, f1_value = validate_model(
+            model, validation_dataloader, freqs_cis, config, preprocessor=preprocessor)
         scheduler.step(val_loss)
         print(f"Validation Loss after Epoch {epoch+1}: {val_loss:.6f}, Validation Accuracy: {val_acc:.2f}")
         model.train()
@@ -439,18 +324,16 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
                 writer.add_scalar('Accuracy/validation', val_acc, epoch+1)
             if val_acc_ud is not None:
                 writer.add_scalar('Accuracy/validation_ud', torch.tensor(val_acc_ud).mean(), epoch+1)
+            # legacy arrays have one column per configured offset (same order as future_offset)
             if val_accuracies is not None:
-                for i, val_acc in enumerate(val_accuracies):
-                    if i+1 in config.future_offset:
-                        writer.add_scalar(f'Accuracy/validation_offset_{i+1}', val_acc, epoch+1)
+                for k, v in zip(config.future_offset, val_accuracies):
+                    writer.add_scalar(f'Accuracy/validation_offset_{k}', v, epoch+1)
             if error_ratios is not None:
-                for i, error_ratio in enumerate(error_ratios):
-                    if i+1 in config.future_offset:
-                        writer.add_scalar(f'Error Ratio/validation_offset_{i+1}', error_ratio, epoch+1)
+                for k, v in zip(config.future_offset, error_ratios):
+                    writer.add_scalar(f'Error Ratio/validation_offset_{k}', v, epoch+1)
             if error_trends is not None:
-                for i, error_trend in enumerate(error_trends):
-                    if i+1 in config.future_offset:
-                        writer.add_scalar(f'Error Trend/validation_offset_{i+1}', error_trend, epoch+1)
+                for k, v in zip(config.future_offset, error_trends):
+                    writer.add_scalar(f'Error Trend/validation_offset_{k}', v, epoch+1)
             if earning_rate is not None:
                 writer.add_scalar('Earning Rate/validation', earning_rate, epoch+1)
                 writer.add_scalar('F1 Score/validation', f1_value, epoch+1)
@@ -465,9 +348,10 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
     elapsedTime = time.time() - startTime
     print(f"Training completed in {elapsedTime:.2f} seconds")
 
+    # drift baseline: mean close[t+k]/close[t] over train samples (computed at fit time)
     train_mean_returns = (
-        train_price_sum / float(train_price_count)
-        if train_price_sum is not None and train_price_count > 0
+        np.asarray(preprocessor.train_mean_ratio, dtype=np.float64)
+        if preprocessor.fit_scope != "identity"
         else None
     )
 
@@ -479,6 +363,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         split_name="val",
         train_mean_returns=train_mean_returns,
         print_report=True,
+        preprocessor=preprocessor,
     )
     test_eval = evaluate_model(
         model,
@@ -488,6 +373,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         split_name="test",
         train_mean_returns=train_mean_returns,
         print_report=True,
+        preprocessor=preprocessor,
     )
 
     test_loss = test_eval["loss"]["total"]
@@ -549,9 +435,16 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             log_path=log_path,
         )
 
+    ckpt_path = getattr(config, "checkpoint_path", None)
+    if ckpt_path:
+        save_checkpoint(model, config, ckpt_path, preprocessor=preprocessor,
+                        extra={"train_loss_history": trainLossHistory, "val_loss_history": validationLossHistory})
+        print(f"Checkpoint saved to {ckpt_path}")
+
     return model, trainLossHistory, validationLossHistory, validationAccuracyHistory, elapsedTime
 
-def validate_model(model, dataloader, freqs_cis, config, split_name="val", train_mean_returns=None, return_details=False):
+def validate_model(model, dataloader, freqs_cis, config, split_name="val", train_mean_returns=None, return_details=False,
+                   preprocessor=None):
     result = evaluate_model(
         model=model,
         dataloader=dataloader,
@@ -560,6 +453,7 @@ def validate_model(model, dataloader, freqs_cis, config, split_name="val", train
         split_name=split_name,
         train_mean_returns=train_mean_returns,
         print_report=True,
+        preprocessor=preprocessor,
     )
     if return_details:
         return result
@@ -606,11 +500,8 @@ if __name__ == "__main__":
             torch.backends.cudnn.benchmark = False
         setSeed(config.seed)
 
-    # train_dataloader, validation_dataloader, test_dataloader = load_multiscale_stock_data(
-    #     hourly_path=trainfilenames[0],
-    #     daily_path=trainfilenames[1],
-    #     config=config
-    # )
+    if config.checkpoint_path is None:
+        config.checkpoint_path = "checkpoints/seed_" + str(config.seed) + "_window_" + str(config.window_size) + ".pt"
 
     train_dataloader, validation_dataloader, test_dataloader = load_multiscale_stock_data(
         hourly_paths=datafiles,

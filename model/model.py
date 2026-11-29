@@ -3,10 +3,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 from dataclasses import dataclass, field
 
+DEFAULT_FEATURE_COLS = [
+    'log_return',            # log(close / prev_close)
+    'open_close',            # open / close - 1
+    'macd_close', 'macd_signal_close', 'macd_hist_close',   # MACD lines / close
+    'sma_10_close', 'sma_20_close', 'sma_50_close',         # sma_k / close - 1
+    'upper_band_close', 'lower_band_close',                 # band / close - 1
+    'bollinger_width_close',                                # (upper - lower) / close
+    'rsi_centered',          # rsi / 100 - 0.5
+    'log_volume_z',          # rolling z-score of log(1 + volume)
+]  # see preprocessing.AVAILABLE_FEATURES ('high_close', 'low_close' also available)
+
+
 # daily price prediction model configuration
 @dataclass
 class ModelConfig:
-    input_size: int = 14
+    input_size: int = 13  # derived: len(feature_cols)
     input_feature_variants: int = 1
     window_size: int = 100
     dim_model: int = 512
@@ -17,29 +29,29 @@ class ModelConfig:
     batch_size: int = 64
     reinit_percent: int = 0
     epoch: int = 200
-    # future_offset: list = field(default_factory=lambda: [1])  # [1, 7, 14, 30]
-    # future_offset: list = field(default_factory=lambda: [1, 2, 3, 4,5,6,7,8,9,10])
-    future_offset: list = field(default_factory=lambda: [1, 7, 14, 30, 60, 90, 120, 150, 180])
+    # Prediction horizons (bars). The price head outputs one value per offset, in this order.
+    future_offset: list = field(default_factory=lambda: [1, 3, 7, 14, 30])
     # val_clip_range: int = 400
     val_clip_range: int = 0
-    feature_cols: list = field(default_factory=lambda: [
-        'open', 'close',
-        'volume',
-        'macd', 'signal_line', 'macd_hist',
-        'sma_10', 'sma_20', 'sma_50',
-        'upper_band', 'lower_band', 'bollinger_width',
-        'rsi'
-        ])
-    target_cols: list = field(default_factory=lambda: [
-        'close',
-        'labels', 'tb_return'
-    ])
+    # Stationary input features (names from preprocessing.AVAILABLE_FEATURES). Order = input column order.
+    feature_cols: list = field(default_factory=lambda: list(DEFAULT_FEATURE_COLS))
+    min_warmup_bars: int = 50  # leading rows dropped (indicator warm-up, never back-filled)
+    volume_z_window: int = 50  # rolling window for log-volume z-score
+    feature_clip: float = 10.0  # clip scaled features to +-this many train std (0 disables)
+    normalize_targets: bool = True  # divide log-return targets by train-split std per offset
+    # Triple-barrier labels (targets only). recompute_labels=True rebuilds them from close
+    # via labels.py (ignores the CSV 'labels'/'tb_return' columns).
+    recompute_labels: bool = True
+    tb_profit_take: float = 0.05
+    tb_stop_loss: float = 0.07
     error_threshold: float = 0.02
     learning_rate: float = 0.002
     # best for lr : [0.002, ]
     min_learning_rate: float = 0.0000000001
-    loss_weights: list = field(default_factory=lambda: [1, 0.00000001, 1])  # weights for price, signal, change losses
-    signal_loss_weights: list = field(default_factory=lambda: [35,1,19]) # weights for sell, hold, buy signals
+    loss_weights: list = field(default_factory=lambda: [1.0, 1.0, 1.0])  # price, signal, change (all targets ~unit scale)
+    # [sell, hold, buy] class weights for the focal loss; None = inverse frequency on the train split.
+    signal_loss_weights: list = None
+    focal_gamma: float = 2.0
     pad_token_id: float = 0.0
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
     seed: int = 218
@@ -47,25 +59,24 @@ class ModelConfig:
     split_mode: str = "chronological"  # "chronological" (default) or "cross_symbol"
     split_ratios: tuple = (0.7, 0.15, 0.15)  # (train, val, test) for chronological split
     split_date_cutoffs: tuple = None  # optional (val_start_date, test_start_date); overrides split_ratios
-    barrier_horizon: int = 15  # triple-barrier label horizon (bars) included in purge gap
+    barrier_horizon: int = 15  # triple-barrier label horizon (bars); also part of the purge gap
     embargo_bars: int = 0  # extra embargo bars on top of mandatory purge gap
     transaction_cost: float = 0.0005  # per-trade (one-way) transaction cost for backtest (0.05%)
     metrics_log_path: str = "runs/metrics.jsonl"  # structured JSONL run log (None to disable)
+    checkpoint_path: str = None  # if set, train_model saves a self-describing checkpoint here
 
     def __post_init__(self):
         if self.split_mode not in ("chronological", "cross_symbol"):
             raise ValueError(
                 f"split_mode must be 'chronological' or 'cross_symbol', got {self.split_mode!r}"
             )
-        self.all_cols = self.feature_cols.copy()
-        for col in self.target_cols:
-            if col not in self.all_cols:
-                self.all_cols.append(col)
-
-        total_weight = sum(self.signal_loss_weights)
-        self.signal_loss_weights = [w / total_weight / 10 for w in self.signal_loss_weights]
-
-        self.input_size = len(self.feature_cols) + 1
+        self.future_offset = [int(k) for k in self.future_offset]
+        if not self.future_offset or min(self.future_offset) <= 0:
+            raise ValueError(f"future_offset must be positive integers, got {self.future_offset}")
+        if self.future_offset != sorted(set(self.future_offset)):
+            raise ValueError(f"future_offset must be strictly increasing, got {self.future_offset}")
+        self.feature_cols = list(self.feature_cols)
+        self.input_size = len(self.feature_cols)
         self.dim_head = self.dim_model // self.num_heads
 
 class Conv1d(nn.Module):
@@ -241,8 +252,10 @@ class TransformerModel(nn.Module):
         self.layers = nn.ModuleList([TransformerLayer(config) for _ in range(config.num_layers)])
 
         self.norm = RMSNorm(config.dim_model, eps=1e-6)
-        self.output_projection = nn.Linear(config.dim_model, max(config.future_offset))
+        # price head: normalized log return log(close[t+k]/close[t]) / std_k for k in future_offset
+        self.output_projection = nn.Linear(config.dim_model, len(config.future_offset))
         self.output_signal = nn.Linear(config.dim_model, 3)
+        # change head: normalized log(tb_return) (triple-barrier outcome); plain linear, unclamped
         self.output_change = nn.Linear(config.dim_model, 1)
 
         self._init_parameters()
@@ -276,15 +289,13 @@ class TransformerModel(nn.Module):
 
         x = self.norm(x)
         last_hidden = x[:, -1, :]            # (B, D)
-        log_return = self.output_projection(last_hidden).squeeze(-1)  # (B,)
-
-        predicted_prices = torch.exp(log_return)
-        predicted_prices = torch.clamp(predicted_prices, min=0.3, max=2.0)
+        # Plain linear heads (no exp / clamp): outputs live in normalized log-return space.
+        # Use Preprocessor.denormalize_price / denormalize_change and exp() for price ratios.
+        predicted_prices = self.output_projection(last_hidden)  # (B, K)
 
         predicted_signals = self.output_signal(last_hidden)
 
-        predicted_changes = self.output_change(last_hidden).squeeze(-1)
-        predicted_changes = torch.clamp(predicted_changes, min=-1.0, max=1.0)
+        predicted_changes = self.output_change(last_hidden).squeeze(-1)  # (B,)
 
         return predicted_prices, predicted_signals, predicted_changes
 
@@ -304,21 +315,22 @@ def create_attention_mask(input, pad_token_id=0):
     return combined_mask
 
 class FocalLoss(nn.Module):
-    def __init__(self, alpha=None, gamma=10, reduction='mean'):
+    """Multi-class focal loss. ``alpha``: optional per-class weight tensor (None = unweighted)."""
+
+    def __init__(self, alpha=None, gamma=2.0, reduction='mean'):
         super(FocalLoss, self).__init__()
         self.alpha = alpha
-        self.gamma = gamma
+        self.gamma = float(gamma)
         self.reduction = reduction
 
     def forward(self, input, target):
-        if self.alpha is not None:
-            weights = self.alpha[target]
-
         ce_loss = F.cross_entropy(input, target, reduction='none')
-        
         pt = torch.exp(-ce_loss)
-        
-        focal_loss = weights * ((1 - pt) ** self.gamma) * ce_loss
+        focal_loss = ((1 - pt) ** self.gamma) * ce_loss
+
+        if self.alpha is not None:
+            alpha = torch.as_tensor(self.alpha, dtype=focal_loss.dtype, device=focal_loss.device)
+            focal_loss = alpha[target] * focal_loss
 
         if self.reduction == 'mean':
             return focal_loss.mean()

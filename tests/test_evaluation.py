@@ -434,7 +434,8 @@ def test_backtest_vs_buy_and_hold_and_transaction_cost():
 
 def test_jsonl_writer_and_checkpoint_evaluation(tiny_config, tmp_path):
     csv_path = tmp_path / "SYN.csv"
-    _write_synthetic_csv(csv_path, n_rows=200, seed=42)
+    # 300 rows: 50 warm-up rows are dropped and tail samples with unknown barrier outcome skipped
+    _write_synthetic_csv(csv_path, n_rows=300, seed=42)
 
     tiny_config.barrier_horizon = 15
     tiny_config.split_ratios = (0.6, 0.2, 0.2)
@@ -487,7 +488,7 @@ def test_jsonl_writer_and_checkpoint_evaluation(tiny_config, tmp_path):
 
     # Standalone checkpoint save + evaluate produces identical metrics and appends 3rd JSONL line
     ckpt_path = str(tmp_path / "ckpt.pt")
-    evaluate.save_checkpoint(trained_model, tiny_config, ckpt_path)
+    evaluate.save_checkpoint(trained_model, tiny_config, ckpt_path, preprocessor=train.resolve_preprocessor(tr_dl))
 
     direct_eval = evaluate.evaluate_model(trained_model, te_dl, tiny_config, split_name="test", print_report=False)
     ckpt_eval = evaluate.evaluate_checkpoint(
