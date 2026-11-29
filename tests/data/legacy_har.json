@@ -1,0 +1,66 @@
+{
+ "format_version": 1,
+ "config": {
+  "method": "har",
+  "horizons": [
+   7,
+   30
+  ],
+  "use_exog": false,
+  "symbols": [
+   "AAA",
+   "BBB"
+  ],
+  "hgb_params": {
+   "max_iter": 300,
+   "learning_rate": 0.05,
+   "max_leaf_nodes": 31,
+   "min_samples_leaf": 200,
+   "l2_regularization": 1.0,
+   "random_state": 0
+  },
+  "ewma_halflife": 35
+ },
+ "feature_cols": [],
+ "exog_cols": [],
+ "fill": {},
+ "stats": {
+  "AAA": {
+   "7": {
+    "median": -4.7703614340571034,
+    "q33": -4.817149669477465,
+    "q67": -4.745097877214258,
+    "var_scale": 1.1955874508356783
+   },
+   "30": {
+    "median": -3.995322881153432,
+    "q33": -4.018718945467182,
+    "q67": -3.945084617293807,
+    "var_scale": 1.0282612750012394
+   }
+  },
+  "BBB": {
+   "7": {
+    "median": -4.982918750731028,
+    "q33": -5.014273625273204,
+    "q67": -4.945883142664547,
+    "var_scale": 1.173515970906901
+   },
+   "30": {
+    "median": -4.177589225886308,
+    "q33": -4.229103405326829,
+    "q67": -4.143317612064681,
+    "var_scale": 1.0480435213080155
+   }
+  }
+ },
+ "train_info": {
+  "train_end": 700,
+  "train_end_date": "2021-07-16 20:00:00",
+  "symbols": [
+   "AAA",
+   "BBB"
+  ]
+ },
+ "sklearn_version": "1.9.1"
+}
