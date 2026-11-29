@@ -55,15 +55,15 @@ def symbol_set(name, frames):
     return pooled.ORIG if name == 'orig' else [s for s in pooled.UNIVERSE if s in frames]
 
 
-def features(frames, syms, commonality):
+def features(frames, syms, commonality, earnings='proxy'):
     """Per-symbol features (exog on) with symbol dummies for ``syms``; commonality columns always span the whole
     (aligned) universe, so the 4-symbol and universe runs see the same market features."""
-    key = os.path.join(OUT, 'cache', f'feats_{len(syms)}_{int(commonality)}.pkl')
+    key = os.path.join(OUT, 'cache', f'feats_{len(syms)}_{int(commonality)}'
+                       + ('' if earnings == 'proxy' else f'_earn{earnings}') + '.pkl')
     if os.path.exists(key):
         return pickle.load(open(key, 'rb'))
     t0 = time.time()
-    fc = VolForecaster('hgb', symbols=syms)
-    base = {s: risk.feature_frame(frames[s], s, syms, True) for s in syms}
+    base = {s: risk.feature_frame(frames[s], s, syms, True, earnings=earnings) for s in syms}
     if commonality:
         allb = {s: risk.base_features(frames[s]) for s in frames}
         C = risk.commonality_features(frames, allb)
@@ -84,7 +84,7 @@ def run_main(a):
     frames, _, _ = universe_frames(only_orig=(a.set == 'orig' and not a.commonality))
     syms = symbol_set(a.set, frames)
     fr = {s: frames[s] for s in syms}
-    feats = features(frames, syms, a.commonality)
+    feats = features(frames, syms, a.commonality, a.earnings)
     bounds = fold_bounds(frames, a.folds)
     hp = json.loads(a.harnet_params) if a.harnet_params else {}
     for meth in a.methods:
@@ -116,7 +116,7 @@ def run_main(a):
             np.savez_compressed(os.path.join(d, f'f{f}.npz'), **preds)
             json.dump({'tag': a.tag, 'method': meth, 'set': a.set, 'train': a.train, 'fold': f,
                        'bounds': [tr, va, L], 'target_norm': a.target_norm, 'feat_norm': a.feat_norm,
-                       'commonality': a.commonality, 'harnet_params': hp, 'stats': stats, 'info': info,
+                       'commonality': a.commonality, 'earnings': a.earnings, 'harnet_params': hp, 'stats': stats, 'info': info,
                        'secs': time.time() - t0}, open(os.path.join(d, f'f{f}.json'), 'w'))
             print(f'[{tag}] fold {f} done {time.time() - t0:.0f}s', flush=True)
 
@@ -280,7 +280,7 @@ def label_ablation(frames, uni, run):
            '|---|---|---|---|---|']
     for ev_name, ev in (('orig', pooled.ORIG), ('universe', uni)):
         for mode in ('global', 'symbol'):
-            hits, f1s, rates, aucs, hrate = [], [], [], [], []
+            f1s, rates, aucs, hrate = [], [], [], []
             for meta in run:
                 tr, va, L = meta['bounds']
                 y = {s: risk.future_logvol(frames[s]['close'].values, h)[0] for s in ev}
@@ -326,6 +326,8 @@ def main():
     r.add_argument('--target-norm', default='none')
     r.add_argument('--feat-norm', default='global')
     r.add_argument('--commonality', action='store_true')
+    r.add_argument('--earnings', choices=['proxy', 'own'], default='proxy',
+                   help="earnings dates: AAPL+GOOGL proxy for every other symbol (default) or each stock's own")
     r.add_argument('--harnet-params', default=None)
     r.add_argument('--ens-members', nargs='*', default=None)
     r.add_argument('--folds', type=int, default=3)

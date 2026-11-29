@@ -85,10 +85,28 @@ def fetch(env_file: str, start='2016-01-01', end='today', alpaca=True):
         d = yf.download(t, start='2015-11-01', interval='1d', progress=False, auto_adjust=False)
         d.columns = [c[0] if isinstance(c, tuple) else c for c in d.columns]
         d[['Close']].to_csv(os.path.join(EXOG_DIR, f"{t.strip('^')}_daily.csv"))
-    for s in ['AAPL', 'GOOGL']:
-        e = yf.Ticker(s).get_earnings_dates(limit=100)
+    fetch_earnings(['AAPL', 'GOOGL'], refresh=True)
+
+
+def fetch_earnings(symbols, limit: int = 100, refresh: bool = False) -> dict:
+    """yfinance ``get_earnings_dates`` per symbol -> ``data/exog/earnings_<SYM>.csv`` (cached; ``refresh`` re-downloads).
+    ETFs / symbols without earnings get no file. Returns {symbol: n_rows or error string}."""
+    import yfinance as yf
+    os.makedirs(EXOG_DIR, exist_ok=True)
+    out = {}
+    for s in symbols:
+        f = os.path.join(EXOG_DIR, f'earnings_{s}.csv')
+        if os.path.exists(f) and not refresh:
+            out[s] = len(pd.read_csv(f)); continue
+        try:
+            e = yf.Ticker(s).get_earnings_dates(limit=limit)
+        except Exception as ex:  # ETFs raise / return None
+            out[s] = f'error: {type(ex).__name__}'; continue
+        if e is None or len(e) == 0:
+            out[s] = 'none'; continue
         e.index.name = 'when'
-        e.to_csv(os.path.join(EXOG_DIR, f'earnings_{s}.csv'))
+        e.to_csv(f); out[s] = len(e)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- helpers
@@ -141,7 +159,11 @@ def _earnings_days(sym: str, trading_days: pd.DatetimeIndex):
 
 
 # ------------------------------------------------------------------------------------------------ build
-def build_exog(timestamps, symbol: str, target_close: np.ndarray, data_dirs=None) -> pd.DataFrame:
+def build_exog(timestamps, symbol: str, target_close: np.ndarray, data_dirs=None,
+               earnings: str = 'proxy') -> pd.DataFrame:
+    """``earnings='proxy'`` (default, original behaviour): AAPL/GOOGL use their own dates, every other symbol the
+    union of AAPL+GOOGL dates. ``'own'``: every symbol with a cached ``earnings_<SYM>.csv`` (``python -m data.exog
+    earnings``) uses its own dates; symbols without one (ETFs) keep the AAPL+GOOGL proxy."""
     data_dirs = data_dirs or [os.path.join(EXOG_DIR, 'alpaca'), os.path.join(os.path.dirname(__file__), 'alpaca')]
     grid = pd.DatetimeIndex(pd.to_datetime(pd.Series(timestamps)))
     ny = _ny(pd.Series(grid))
@@ -198,7 +220,8 @@ def build_exog(timestamps, symbol: str, target_close: np.ndarray, data_dirs=None
     trading_days = pd.DatetimeIndex(day.unique())
     ev = [_event_feats(day, trading_days, FOMC_DATES, 30, 'fomc'),
           _event_feats(day, trading_days, CPI_DATES, 30, 'cpi')]
-    if symbol in ('AAPL', 'GOOGL'):
+    own = earnings == 'own' and os.path.exists(os.path.join(EXOG_DIR, f'earnings_{symbol}.csv'))
+    if symbol in ('AAPL', 'GOOGL') or own:
         ed = _earnings_days(symbol, trading_days)
     else:
         ed = _earnings_days('AAPL', trading_days) + _earnings_days('GOOGL', trading_days)
@@ -209,9 +232,20 @@ def build_exog(timestamps, symbol: str, target_close: np.ndarray, data_dirs=None
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=['fetch'])
+    ap.add_argument('cmd', choices=['fetch', 'earnings'])
+    ap.add_argument('--symbols', nargs='*', default=None, help='earnings: symbols (default: model.pooled.UNIVERSE)')
+    ap.add_argument('--refresh', action='store_true')
     ap.add_argument('--env-file', default='.env')
     ap.add_argument('--end', default='today')
     ap.add_argument('--skip-alpaca', action='store_true', help='only refresh the yfinance downloads')
     a = ap.parse_args()
-    fetch(a.env_file, end=a.end, alpaca=not a.skip_alpaca)
+    if a.cmd == 'earnings':
+        if a.symbols:
+            syms = a.symbols
+        else:
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'model'))
+            from pooled import UNIVERSE as syms
+        for k, v in fetch_earnings(syms, refresh=a.refresh).items():
+            print(k, v)
+    else:
+        fetch(a.env_file, end=a.end, alpaca=not a.skip_alpaca)

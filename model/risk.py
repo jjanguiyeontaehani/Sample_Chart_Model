@@ -32,7 +32,7 @@ import os
 import pickle
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
@@ -114,11 +114,60 @@ def future_logvol(close: np.ndarray, h: int):
     return 0.5 * np.log(rv2 + EPS), rv2
 
 
-def feature_frame(df: pd.DataFrame, sym: str, symbols: Sequence[str], use_exog: bool = True) -> pd.DataFrame:
+def _day_layout(dates):
+    """(day ordinal per bar, index of each day's first bar, index of each day's last bar) on NY trading dates."""
+    day = day_index(dates)
+    new = np.r_[True, day[1:] != day[:-1]]
+    k = np.cumsum(new) - 1
+    first = np.flatnonzero(new)
+    last = np.r_[first[1:] - 1, len(day) - 1]
+    return k, first, last
+
+
+def future_logvol_days(dates, close: np.ndarray, d: int):
+    """Daily-horizon target: y_t = log sqrt(sum of squared 1h log returns over the next ``d`` NY trading days after
+    the day of bar t) -- the overnight gap is inside the first bar's return, so this is the daily realized variance
+    built from hourly bars. Meant for decision bars (each day's last bar); NaN where the window runs past the end."""
+    r = np.r_[0.0, np.diff(np.log(np.asarray(close, float)))]
+    c2 = np.cumsum(np.r_[0.0, r ** 2])
+    k, _, last = _day_layout(dates)
+    rv2 = np.full(len(r), np.nan)
+    ok = k + d < len(last)
+    rv2[ok] = c2[last[k[ok] + d] + 1] - c2[last[k[ok]] + 1]
+    return 0.5 * np.log(rv2 + EPS), rv2
+
+
+DAILY_HAR_COLS = ('dlrv1', 'dlrv5', 'dlrv22')
+
+
+def daily_har_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Classic daily HAR regressors from 1h bars (causal; row t uses bars <= t): log sqrt of today's realized
+    variance so far (``dlrv1``; complete at the day's last bar) and of the mean daily RV over the last 5 / 22 days
+    including today (``dlrv5`` / ``dlrv22``)."""
+    r = np.r_[0.0, np.diff(np.log(df['close'].values.astype(float)))]
+    c2 = np.cumsum(np.r_[0.0, r ** 2])
+    k, first, last = _day_layout(df['Date'])
+    t = np.arange(len(r))
+    today = c2[t + 1] - c2[first[k]]
+    full = c2[last + 1] - c2[first]                       # complete-day RV per day
+    cf = np.cumsum(np.r_[0.0, full])
+    out = {'dlrv1': 0.5 * np.log(today + EPS)}
+    for w in (5, 22):
+        lo = np.maximum(k - (w - 1), 0)
+        prev = cf[k] - cf[lo]                             # complete days lo..k-1
+        n = (k - lo + 1).astype(float)
+        out[f'dlrv{w}'] = np.where(k >= w - 1, 0.5 * np.log((prev + today) / n + EPS), np.nan)
+    return pd.DataFrame(out)
+
+
+def feature_frame(df: pd.DataFrame, sym: str, symbols: Sequence[str], use_exog: bool = True,
+                  earnings: str = 'proxy') -> pd.DataFrame:
+    """Base + (optional) exog features + symbol dummies. ``earnings``: see data.exog.build_exog ('proxy' default)."""
     F = base_features(df)
     if use_exog:
         from data.exog import build_exog
-        F = pd.concat([F, build_exog(df['Date'], sym, df['close'].values)], axis=1)
+        kw = {} if earnings == 'proxy' else {'earnings': earnings}
+        F = pd.concat([F, build_exog(df['Date'], sym, df['close'].values, **kw)], axis=1)
     for s in symbols:
         F[f'sym_{s}'] = float(s == sym)
     return F
@@ -143,7 +192,7 @@ def _har_design(F: pd.DataFrame) -> np.ndarray:
 
 
 METHODS = ('ewma', 'har', 'harx', 'harx_lvl', 'hgb', 'ens')          # original set (CLI default)
-NEW_METHODS = ('harnet', 'harnet_x', 'ens2')                          # opt-in additions
+NEW_METHODS = ('harnet', 'harnet_x', 'ens2', 'har_d')                 # opt-in additions (har_d: target_unit='day')
 ALL_METHODS = METHODS + NEW_METHODS
 EXOG_METHODS = ('harx', 'harx_lvl', 'hgb', 'ens', 'harnet_x', 'ens2')
 ENS2_MEMBERS = ('harnet_x', 'harx')
@@ -212,16 +261,20 @@ class VolForecaster:
     def __init__(self, method: str = 'hgb', horizons: Sequence[int] = HORIZONS, use_exog: bool = True,
                  symbols: Sequence[str] = SYMS, hgb_params: Optional[dict] = None, ewma_halflife: int = 35,
                  harnet_params: Optional[dict] = None, ens_members: Optional[Sequence[str]] = None,
-                 target_norm: str = 'none', feat_norm: str = 'global', commonality: bool = False):
+                 target_norm: str = 'none', feat_norm: str = 'global', commonality: bool = False,
+                 target_unit: str = 'bar'):
         if method not in ALL_METHODS:
             raise ValueError(method)
+        if target_unit not in ('bar', 'day') or (method == 'har_d' and target_unit != 'day'):
+            raise ValueError(f'target_unit {target_unit!r} (har_d needs target_unit="day")')
+        self.target_unit = target_unit
         if target_norm not in ('none', 'global', 'symbol') or feat_norm not in ('global', 'symbol'):
             raise ValueError((target_norm, feat_norm))
         if target_norm != 'none' and method in ('harx_lvl', 'ewma'):
             raise ValueError(f'target_norm is not supported for {method}')
         self.harnet_params = dict(harnet_params or {})
         self.ens_members = tuple(ens_members) if ens_members else (ENS2_MEMBERS if method == 'ens2' else ())
-        if any(m not in ('har', 'harx', 'hgb', 'harnet', 'harnet_x') for m in self.ens_members):
+        if any(m not in ('har', 'harx', 'hgb', 'harnet', 'harnet_x', 'har_d') for m in self.ens_members):
             raise ValueError(f'ens members {self.ens_members}')
         self.target_norm, self.feat_norm, self.commonality = target_norm, feat_norm, bool(commonality)
         self.tnorm: Dict[int, Dict[str, tuple]] = {}
@@ -238,8 +291,34 @@ class VolForecaster:
         self.train_info: dict = {}
 
     # ---------------------------------------------------------------- features / design
+    def _frame(self, df: pd.DataFrame, sym: str) -> pd.DataFrame:
+        F = feature_frame(df, sym, self.symbols, self.use_exog)
+        return self.add_day_features(F, df)
+
+    def add_day_features(self, F: pd.DataFrame, df: pd.DataFrame) -> pd.DataFrame:
+        """target_unit='day': append the daily HAR regressors (``DAILY_HAR_COLS``) unless present."""
+        if self.target_unit != 'day' or all(c in F.columns for c in DAILY_HAR_COLS):
+            return F
+        return pd.concat([F, daily_har_features(df)], axis=1)
+
+    # target / training rows: 'bar' = h-bar-ahead log RV on every bar; 'day' = next-h-trading-days log RV on
+    # decision bars (each day's last bar) only, purged by h * BARS_PER_DAY bars (>= the target window length)
+    def _target(self, df: pd.DataFrame, h: int):
+        if self.target_unit == 'day':
+            return future_logvol_days(df['Date'], df['close'].values, h)
+        return future_logvol(df['close'].values, h)
+
+    def _purge(self, h: int) -> int:
+        return h * BARS_PER_DAY if self.target_unit == 'day' else h
+
+    def _rows(self, F: pd.DataFrame, lo: int, hi: int) -> np.ndarray:
+        t = np.arange(lo, max(hi, lo))
+        if self.target_unit == 'day':
+            t = t[F['last'].values[t] > 0]
+        return t
+
     def features(self, frames: Dict[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:
-        out = {s: feature_frame(frames[s], s, self.symbols, self.use_exog) for s in frames}
+        out = {s: self._frame(frames[s], s) for s in frames}
         if self.commonality:
             C = commonality_features(frames, out)
             out = {s: pd.concat([F, C], axis=1) for s, F in out.items()}
@@ -257,6 +336,9 @@ class VolForecaster:
     def _design(self, part: str, F: pd.DataFrame) -> np.ndarray:
         if part == 'hgb':
             return F[self.feature_cols].values.astype(np.float32)
+        if part == 'har_d':
+            sym = F[[c for c in F.columns if c.startswith('sym_')]].values
+            return np.nan_to_num(np.column_stack([F[list(DAILY_HAR_COLS)].values, sym]))
         H = _har_design(F)
         if part == 'har':
             return H
@@ -300,6 +382,8 @@ class VolForecaster:
         ``val_end`` is only used by the harnet parts (early stopping on [train_end, val_end - h)); without it they
         hold out the last 15% of each symbol's training bars (purged by h)."""
         feats = feats if feats is not None else self.features(frames)
+        if self.target_unit == 'day':
+            feats = {s: (self.add_day_features(F, frames[s]) if s in frames else F) for s, F in feats.items()}
         syms = [s for s in self.symbols if s in frames]
         cols = list(feats[syms[0]].columns)
         if self.feat_norm == 'symbol':
@@ -325,7 +409,8 @@ class VolForecaster:
                 continue
             self.models[h] = {}
             if self.target_norm != 'none':
-                ys = {s: future_logvol(frames[s]['close'].values, h)[0][WARM:max(train_end - h, WARM)] for s in syms}
+                ys = {s: self._target(frames[s], h)[0][self._rows(feats[s], WARM, train_end - self._purge(h))]
+                      for s in syms}
                 allv = np.concatenate(list(ys.values()))
                 g = (float(np.nanmean(allv)), float(np.nanstd(allv)))
                 self.tnorm[h] = {s: ((float(np.nanmean(ys[s])), float(np.nanstd(ys[s]) + 1e-12))
@@ -336,8 +421,8 @@ class VolForecaster:
                     continue
                 X, Y = [], []
                 for s in syms:
-                    y, rv2 = future_logvol(frames[s]['close'].values, h)
-                    t = np.arange(WARM, max(train_end - h, WARM))
+                    y, rv2 = self._target(frames[s], h)
+                    t = self._rows(feats[s], WARM, train_end - self._purge(h))
                     X.append(self._design(part, feats[s].iloc[t])); yt = rv2[t] if part == 'harx_lvl' else y[t]
                     if self.target_norm != 'none':
                         mu, sd = self.tnorm[h][s]; yt = (yt - mu) / sd
@@ -359,10 +444,12 @@ class VolForecaster:
             last = feats[s]['last'].values > 0
             self.stats[s] = {}
             for j, h in enumerate(self.horizons):
-                t = np.arange(WARM, max(train_end - h, WARM))
-                y, rv2 = future_logvol(frames[s]['close'].values, h)
+                t = np.arange(WARM, max(train_end - self._purge(h), WARM))
+                y, rv2 = self._target(frames[s], h)
                 p = P[t, j]; dm = last[t] & np.isfinite(p)
                 cm = np.isfinite(rv2[t]) & np.isfinite(p)
+                if self.target_unit == 'day':
+                    cm &= last[t]
                 self.stats[s][h] = {
                     'median': float(np.median(p[dm])),
                     'q33': float(np.quantile(p[dm], 1 / 3)), 'q67': float(np.quantile(p[dm], 2 / 3)),
@@ -377,13 +464,14 @@ class VolForecaster:
         HN = _harnet_module().HARNet
         rows = {'tr': ([], [], [], [], []), 'va': ([], [], [], [], [])}
         for s in syms:
-            y, rv2 = future_logvol(frames[s]['close'].values, h)
-            hi = max(train_end - h, WARM)
+            y, rv2 = self._target(frames[s], h)
+            ph = self._purge(h)
+            hi = max(train_end - ph, WARM)
             if val_end is not None:
-                spans = {'tr': np.arange(WARM, hi), 'va': np.arange(train_end, max(val_end - h, train_end))}
+                spans = {'tr': self._rows(feats[s], WARM, hi), 'va': self._rows(feats[s], train_end, val_end - ph)}
             else:
                 cut = WARM + int((hi - WARM) * 0.85)
-                spans = {'tr': np.arange(WARM, max(cut - h, WARM)), 'va': np.arange(cut, hi)}
+                spans = {'tr': self._rows(feats[s], WARM, cut - ph), 'va': self._rows(feats[s], cut, hi)}
             for k, t in spans.items():
                 X = self._design(part, feats[s].iloc[t]); off, scl = self._tn(h, s, len(t))
                 rows[k][0].append(X); rows[k][1].append(y[t]); rows[k][2].append(rv2[t])
@@ -399,8 +487,8 @@ class VolForecaster:
             if F is None:
                 if self.commonality:
                     raise ValueError('commonality forecasters need F = features(frames) over the whole universe')
-                F = feature_frame(df, sym, self.symbols, self.use_exog)
-            F = self._prep(sym, F)
+                F = self._frame(df, sym)
+            F = self._prep(sym, self.add_day_features(F, df))
         return self._predict_prepped(sym, df, F)
 
     def _predict_prepped(self, sym: str, df: pd.DataFrame, F: Optional[pd.DataFrame] = None) -> np.ndarray:
@@ -409,10 +497,11 @@ class VolForecaster:
             r = np.r_[0.0, np.diff(np.log(df['close'].values.astype(float)))]
             lv = 0.5 * np.log(ewm_var(r ** 2, self.ewma_halflife) + EPS)
             for j, h in enumerate(self.horizons):
-                out[:, j] = lv + 0.5 * np.log(h)
+                out[:, j] = lv + 0.5 * np.log(h * (BARS_PER_DAY if self.target_unit == 'day' else 1))
         else:
             if F is None:
-                F = feature_frame(df, sym, self.symbols, self.use_exog)
+                F = self._frame(df, sym)
+            F = self.add_day_features(F, df)
             Xs = {part: self._design(part, F) for part in self._parts()}
             for j, h in enumerate(self.horizons):
                 ps = []
@@ -438,7 +527,8 @@ class VolForecaster:
     def annual_vol(self, sym: str, logvol: np.ndarray, h: int) -> np.ndarray:
         """Calibrated annualized vol forecast: sqrt(var_scale * exp(2p) * bars_per_year / h)."""
         st = self.stats[sym][h]
-        return np.sqrt(st['var_scale'] * np.exp(2 * np.asarray(logvol)) * ANN * BARS_PER_DAY / h)
+        bars = h * BARS_PER_DAY if self.target_unit == 'day' else h
+        return np.sqrt(st['var_scale'] * np.exp(2 * np.asarray(logvol)) * ANN * BARS_PER_DAY / bars)
 
     # ---------------------------------------------------------------- persistence
     def config(self) -> dict:
@@ -446,7 +536,7 @@ class VolForecaster:
              'symbols': self.symbols, 'hgb_params': self.hgb_params, 'ewma_halflife': self.ewma_halflife}
         # opt-in options are written only when used, so existing configs / checkpoints stay identical
         for k, default in (('harnet_params', {}), ('ens_members', ()), ('target_norm', 'none'),
-                           ('feat_norm', 'global'), ('commonality', False)):
+                           ('feat_norm', 'global'), ('commonality', False), ('target_unit', 'bar')):
             v = getattr(self, k)
             if (tuple(v) if isinstance(v, (list, tuple)) else v) != default:
                 c[k] = list(v) if isinstance(v, tuple) else v
@@ -483,7 +573,7 @@ class VolForecaster:
         c = blob['config']
         self = cls(c['method'], c['horizons'], c['use_exog'], c['symbols'], c['hgb_params'], c['ewma_halflife'],
                    c.get('harnet_params'), c.get('ens_members'), c.get('target_norm', 'none'),
-                   c.get('feat_norm', 'global'), c.get('commonality', False))
+                   c.get('feat_norm', 'global'), c.get('commonality', False), c.get('target_unit', 'bar'))
         self.models = {}
         for h, d in blob['models'].items():
             self.models[int(h)] = {}
@@ -612,9 +702,14 @@ def periods(df: pd.DataFrame, mode: str = 'daily') -> pd.DataFrame:
 
 
 def simulate(gap, intra, raw, overlay: RiskOverlay, cost_bps: float = 5.0, k0: int = 1, k1: Optional[int] = None,
-             next_decision: bool = False):
+             next_decision: bool = False, cash_rate: float = 0.0, borrow_rate: float = 0.0,
+             periods_per_year: float = ANN):
     """Run the overlay over periods [k0, k1). Exposure in period k is decided at the close of period k-1 from
     ``raw[k-1]`` and the strategy drawdown at that close; executed at the open of period k. Starts flat (0).
+
+    ``cash_rate`` / ``borrow_rate`` (annual, simple, default 0 = old behaviour): each period the uninvested part
+    ``max(1 - pos, 0)`` earns ``cash_rate / periods_per_year`` and the levered part ``max(pos - 1, 0)`` pays
+    ``borrow_rate / periods_per_year`` (accrued on the period's exposure ``pos``).
 
     Returns dict with per-period net returns ``ret``, exposure ``pos`` (held during the open->close of each period)
     and ``trade`` = |pos_k - pos_{k-1}|."""
@@ -629,6 +724,8 @@ def simulate(gap, intra, raw, overlay: RiskOverlay, cost_bps: float = 5.0, k0: i
         p = overlay.step(raw[k - 1], dd)
         g = 0.0 if not np.isfinite(gap[k]) else gap[k]
         r = (1 + prev * g) * (1 - c * abs(p - prev)) * (1 + p * intra[k]) - 1
+        if cash_rate or borrow_rate:
+            r += (max(1.0 - p, 0.0) * cash_rate - max(p - 1.0, 0.0) * borrow_rate) / periods_per_year
         ret[i], pos[i], trade[i] = r, p, abs(p - prev)
         eq *= 1 + r; peak = max(peak, eq); prev = p
     out = {'ret': ret, 'pos': pos, 'trade': trade, 'drawdown': 1.0 - eq / peak}
@@ -637,16 +734,19 @@ def simulate(gap, intra, raw, overlay: RiskOverlay, cost_bps: float = 5.0, k0: i
     return out
 
 
-def metrics(ret, pos=None, trade=None, ann: int = ANN) -> dict:
+def metrics(ret, pos=None, trade=None, ann: int = ANN, rf: float = 0.0) -> dict:
+    """Per-period return metrics. ``rf`` = annual risk-free rate: Sharpe / Sortino use ``ret - rf / ann``
+    (default 0 = raw returns, the old behaviour); CAGR / MDD / Calmar always use the raw returns."""
     ret = np.asarray(ret, float); n = len(ret)
+    ex = ret - rf / ann if rf else ret
     eq = np.cumprod(1 + ret); dd = 1 - eq / np.maximum.accumulate(np.r_[1.0, eq])[1:]
     yrs = n / ann
     cagr = float(eq[-1] ** (1 / yrs) - 1) if n else np.nan
     sd = float(np.std(ret, ddof=1)) if n > 1 else np.nan
-    down = np.sqrt(np.mean(np.minimum(ret, 0) ** 2))
+    down = np.sqrt(np.mean(np.minimum(ex, 0) ** 2))
     mdd = float(dd.max())
-    out = {'cagr': cagr, 'vol': sd * np.sqrt(ann), 'sharpe': float(np.mean(ret) / (sd + 1e-12) * np.sqrt(ann)),
-           'sortino': float(np.mean(ret) / (down + 1e-12) * np.sqrt(ann)), 'mdd': mdd,
+    out = {'cagr': cagr, 'vol': sd * np.sqrt(ann), 'sharpe': float(np.mean(ex) / (sd + 1e-12) * np.sqrt(ann)),
+           'sortino': float(np.mean(ex) / (down + 1e-12) * np.sqrt(ann)), 'mdd': mdd,
            'calmar': cagr / mdd if mdd > 0 else np.nan, 'days': n}
     if pos is not None:
         out['expo'] = float(np.mean(pos))
@@ -723,13 +823,51 @@ def policy_grid(family: str) -> List[OverlayConfig]:
 FAMILIES = ['vt', 'vt15', 'regime', 'combo', 'vt_fixed']
 
 
-def _run(per, preds, stats, cfg, sym, window, cost):
+def to_daily(res: dict, dates) -> dict:
+    """Aggregate a bar-mode ``simulate`` result to NY trading days: compounded ``ret``, mean ``pos``, summed
+    ``trade`` (so daily metrics / bootstrap tests stay comparable with the daily mode)."""
+    d = pd.to_datetime(np.asarray(dates)).normalize()
+    key = np.r_[True, d[1:] != d[:-1]].cumsum() - 1
+    n = int(key[-1]) + 1 if len(key) else 0
+    lr = np.bincount(key, np.log1p(res['ret']), n)
+    cnt = np.bincount(key, None, n)
+    out = {'ret': np.expm1(lr), 'pos': np.bincount(key, res['pos'], n) / cnt,
+           'trade': np.bincount(key, res['trade'], n), 'drawdown': res['drawdown']}
+    return out
+
+
+def _run(per, preds, stats, cfg, sym, window, cost, carry=None):
+    """``carry`` (optional): dict(cash_rate, borrow_rate, periods_per_year, bar_mode) -> simulate kwargs; bar-mode
+    results are aggregated to daily returns."""
     P = per[sym]; k0, k1 = window
+    kw = {} if not carry else {k: carry[k] for k in ('cash_rate', 'borrow_rate', 'periods_per_year')}
     if cfg.policy == 'bh':
-        return simulate(P['gap'].values, P['intra'].values, np.ones(len(P)), RiskOverlay(cfg, {}), cost, k0, k1)
-    ov = RiskOverlay(cfg, stats[sym])
-    raw = ov.raw_target(preds[sym][P['last'].values, HORIZONS.index(cfg.horizon)])
-    return simulate(P['gap'].values, P['intra'].values, raw, ov, cost, k0, k1)
+        out = simulate(P['gap'].values, P['intra'].values, np.ones(len(P)), RiskOverlay(cfg, {}), cost, k0, k1, **kw)
+    else:
+        ov = RiskOverlay(cfg, stats[sym])
+        raw = ov.raw_target(preds[sym][P['last'].values, HORIZONS.index(cfg.horizon)])
+        out = simulate(P['gap'].values, P['intra'].values, raw, ov, cost, k0, k1, **kw)
+    if carry and carry.get('bar_mode'):
+        out = to_daily(out, P['date'].values[k0:k1])
+    return out
+
+
+SELECT_OBJECTIVES = ('sharpe', 'calmar', 'mdd', 'sortino')
+
+
+def select_score(ret, objective: str = 'sharpe', rf: float = 0.0) -> float:
+    """Validation score of one daily return series (higher = better). ``mdd`` = -max drawdown (pure risk
+    minimisation; tends to pick the lowest exposure), ``calmar`` = CAGR / MDD."""
+    if objective == 'sharpe':
+        return sharpe(np.asarray(ret, float) - rf / ANN) if rf else sharpe(ret)
+    m = metrics(ret, rf=rf)
+    if objective == 'mdd':
+        return -m['mdd']
+    if objective == 'calmar':
+        return m['calmar'] if np.isfinite(m['calmar']) else -np.inf
+    if objective == 'sortino':
+        return m['sortino']
+    raise ValueError(f'objective must be one of {SELECT_OBJECTIVES}')
 
 
 def forecast_accuracy(fc, pr, frames, lo, hi) -> dict:
@@ -762,8 +900,17 @@ def backtest_main(a):
     frames = {s: v.iloc[:n].reset_index(drop=True) for s, v in frames.items()}
     d0 = frames[a.symbols[0]]['Date']
     assert all((v['Date'].values == d0.values).all() for v in frames.values()), 'symbols must share one bar grid'
-    per = {s: periods(frames[s]) for s in a.symbols}
-    print(f'bars={n} days={len(per[a.symbols[0]])} symbols={a.symbols}', flush=True)
+    rebalance = getattr(a, 'rebalance', 'daily')
+    per = {s: periods(frames[s], 'bar' if rebalance == 'bar' else 'daily') for s in a.symbols}
+    objective = getattr(a, 'select', 'sharpe')
+    rf = float(getattr(a, 'cash_rate', 0.0) or 0.0)
+    carry = None
+    if rebalance == 'bar' or rf or getattr(a, 'borrow_rate', 0.0):
+        carry = {'cash_rate': rf, 'borrow_rate': float(getattr(a, 'borrow_rate', 0.0) or 0.0),
+                 'periods_per_year': ANN * (BARS_PER_DAY if rebalance == 'bar' else 1), 'bar_mode': rebalance == 'bar'}
+    families = list(getattr(a, 'families', None) or FAMILIES)
+    print(f'bars={n} periods={len(per[a.symbols[0]])} symbols={a.symbols} rebalance={rebalance} select={objective} '
+          f'cash={rf} borrow={carry["borrow_rate"] if carry else 0.0}', flush=True)
     feats_x = VolForecaster('hgb', symbols=a.symbols).features(frames)
     feats_b = VolForecaster('har', symbols=a.symbols).features(frames)
     print(f'features ready ({time.time() - t0:.0f}s), exog n_feat={feats_x[a.symbols[0]].shape[1]}', flush=True)
@@ -790,13 +937,14 @@ def backtest_main(a):
 
         def evaluate(meth, cfg, sp, cost):
             fc, pr = fcs.get(meth, (None, None))
-            return {s: _run(per, pr, fc.stats if fc else None, cfg, s, W[sp], cost) for s in a.symbols}
+            return {s: _run(per, pr, fc.stats if fc else None, cfg, s, W[sp], cost, carry) for s in a.symbols}
 
         cands = [('bh', 'bh', OverlayConfig('bh'), None)]
         for meth in a.forecasters:
-            for fam in FAMILIES:
+            for fam in families:
                 G = policy_grid(fam)
-                scores = [np.mean([sharpe(r['ret']) for r in evaluate(meth, cfg, 'val', 5.0).values()]) for cfg in G]
+                scores = [np.mean([select_score(r['ret'], objective, rf) for r in evaluate(meth, cfg, 'val', 5.0).values()])
+                          for cfg in G]
                 i = int(np.argmax(scores))
                 allscores.setdefault((meth, fam), []).append(scores)
                 cands.append((meth, fam, G[i], float(scores[i])))
@@ -807,13 +955,13 @@ def backtest_main(a):
         def add_records(meth, fam, cfg, vs, cost, fold=fold):
             res = evaluate(meth, cfg, 'test', cost)
             port = np.mean([r['ret'] for r in res.values()], 0)
-            rows = {s: metrics(r['ret'], r['pos'], r['trade']) for s, r in res.items()}
+            rows = {s: metrics(r['ret'], r['pos'], r['trade'], rf=rf) for s, r in res.items()}
             rows['PORT'] = metrics(port, np.mean([r['pos'] for r in res.values()], 0),
-                                   np.mean([r['trade'] for r in res.values()], 0))
+                                   np.mean([r['trade'] for r in res.values()], 0), rf=rf)
             bport = np.mean([r['ret'] for r in bhres[cost].values()], 0)
             for s, m in rows.items():
                 x = port if s == 'PORT' else res[s]['ret']; b = bport if s == 'PORT' else bhres[cost][s]['ret']
-                vm = metrics(b * np.std(x) / np.std(b))       # B&H scaled to the strategy's realized vol
+                vm = metrics(b * np.std(x) / np.std(b), rf=rf)  # B&H scaled to the strategy's realized vol
                 records.append({'fold': fold, 'forecaster': meth, 'family': fam, 'cost_bps': cost, 'symbol': s,
                                 'cfg': cfg.to_dict(), 'val_mean_sharpe': vs, **m,
                                 'mdd_bh_vm': vm['mdd'], 'cagr_bh_vm': vm['cagr']})
@@ -843,13 +991,16 @@ def backtest_main(a):
         dflt.append((float(m[i]), meth, fam, G[i]))
         for cost in (0.0, 5.0, 10.0):
             add_records(meth, fam + '_dflt', G[i], float(m[i]), cost)
-    best = max(dflt, key=lambda x: x[0])
-    with open(os.path.join(a.out, 'default_policy.json'), 'w') as f:
-        json.dump({'forecaster': best[1], 'family': best[2], 'val_mean_sharpe_all_folds': best[0],
-                   'policy': best[3].to_dict(),
-                   'per_forecaster': [{'forecaster': m_, 'family': f_, 'val': v_, 'policy': c_.to_dict()}
-                                      for v_, m_, f_, c_ in sorted(dflt, key=lambda x: -x[0])]}, f, indent=1)
-    print(f'val-selected default: {best[1]} {best[2]} {best[3]}', flush=True)
+    best = max(dflt, key=lambda x: x[0]) if dflt else None
+    if best is not None:
+        with open(os.path.join(a.out, 'default_policy.json'), 'w') as f:
+            json.dump({'forecaster': best[1], 'family': best[2], 'val_mean_sharpe_all_folds': best[0],
+                       **({'select': objective, 'rebalance': rebalance, 'cash_rate': rf,
+                           'borrow_rate': float(getattr(a, 'borrow_rate', 0.0) or 0.0)} if carry or objective != 'sharpe' else {}),
+                       'policy': best[3].to_dict(),
+                       'per_forecaster': [{'forecaster': m_, 'family': f_, 'val': v_, 'policy': c_.to_dict()}
+                                          for v_, m_, f_, c_ in sorted(dflt, key=lambda x: -x[0])]}, f, indent=1)
+        print(f'val-selected default: {best[1]} {best[2]} {best[3]}', flush=True)
     with open(os.path.join(a.out, 'records.jsonl'), 'w') as f:
         for r in records:
             f.write(json.dumps(r, default=float) + '\n')
@@ -862,13 +1013,13 @@ def backtest_main(a):
                         **{f'{m}|{fam}|{s}': np.concatenate(v) for (m, fam, s), v in daily.items()})
     # paired tests on the concatenated (disjoint) test periods, 5bp
     tests = []
-    for fam in FAMILIES:
+    for fam in families:
         for s in a.symbols + ['PORT']:
             for meth, ref in TEST_PAIRS:
                 ka = (meth, fam, s); kb = (ref, fam, s) if ref != 'bh' else ('bh', 'bh', s)
                 if ka not in daily or kb not in daily:
                     continue
-                x = np.concatenate(daily[ka]); y = np.concatenate(daily[kb])
+                x = np.concatenate(daily[ka]) - rf / ANN; y = np.concatenate(daily[kb]) - rf / ANN
                 t = sharpe_diff_test(x, y, B=a.boot, seed=0)
                 per_fold = [sharpe(u) - sharpe(v) for u, v in zip(daily[ka], daily[kb])]
                 tests.append({'family': fam, 'symbol': s, 'a': meth, 'b': ref, **t, 'per_fold': per_fold})
@@ -992,6 +1143,15 @@ def main(argv=None):
     b.add_argument('--forecasters', nargs='+', default=list(METHODS), choices=ALL_METHODS)
     b.add_argument('--boot', type=int, default=4000)
     b.add_argument('--out', default=os.path.join(ROOT, 'runs', 'risk'))
+    b.add_argument('--families', nargs='+', default=None, choices=FAMILIES + ['vt_default', 'bh'],
+                   help=f'policy families (default {FAMILIES})')
+    b.add_argument('--select', default='sharpe', choices=SELECT_OBJECTIVES,
+                   help='validation objective for the policy grid (mean over symbols; default sharpe)')
+    b.add_argument('--rebalance', default='daily', choices=('daily', 'bar'),
+                   help='decide once per day (last bar) or at every 1h bar (metrics on daily-aggregated returns)')
+    b.add_argument('--cash-rate', type=float, default=0.0,
+                   help='annual yield on uninvested cash (1 - exposure); also the Sharpe/Sortino risk-free rate')
+    b.add_argument('--borrow-rate', type=float, default=0.0, help='annual cost on levered exposure (exposure - 1)')
     f = sub.add_parser('fit')
     f.add_argument('--data-dir', default=DEFAULT_DATA_DIR)
     f.add_argument('--symbols', nargs='+', default=SYMS)
