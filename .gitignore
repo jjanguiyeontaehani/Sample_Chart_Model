@@ -17,3 +17,6 @@ performance.txt
 
 # secrets
 .env
+
+# Alpaca long-history downloads (data/fetch_alpaca.py --out data/alpaca); never commit data
+data/alpaca/

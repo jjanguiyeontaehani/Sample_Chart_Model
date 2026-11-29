@@ -1,262 +1,412 @@
-"""Alpaca Market Data 시간봉(1h) 수집기. yfinance(최근 730일 제한) 대신 2016년~현재 데이터를 받는다.
+"""Alpaca Market Data hourly bar fetcher (US stocks/ETFs, 2016-present) -> training CSV.
 
-사용(저장소 루트):
-    python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ --start 2016-01-01 --end today --out data
+Usage (repo root; keys from env vars or a git-ignored .env, see README):
+    python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ QQQ --start 2016-01-01 --end today
 
-설계 결정
-- 공식 SDK(alpaca-py) 대신 ``requests`` 로 REST(``GET /v2/stocks/bars``)를 직접 호출한다. 의존성이 가볍고
-  (alpaca-py는 pydantic 등을 끌어온다), 429/페이지네이션/재시도를 직접 제어하며 HTTP 계층만 mock 하면 테스트된다.
-- 키는 환경변수 ``ALPACA_API_KEY`` / ``ALPACA_SECRET_KEY`` 에서만 읽는다(.env 는 python-dotenv가 있으면 로드).
-  키 값은 출력/로그/예외 메시지에 넣지 않는다.
+Design
+------
+* Plain REST (``GET /v2/stocks/bars``) via ``requests``; no SDK. Pagination, 429/5xx backoff and the
+  HTTP layer are small and fully mockable (tests inject a fake session).
+* Default ``feed=sip`` (consolidated tape, all venues). The free plan serves SIP history older than
+  15 minutes; ``feed=iex`` has no bars before ~2020 and only IEX volume. If a SIP request is refused
+  (HTTP 403) because it touches the last 15 minutes, the request is retried once ending at now-16min.
+* Default ``--timeframe 1h``: 30Min bars are fetched and resampled to **09:30-anchored** regular-session
+  hourly bars (America/New_York, DST-aware), exactly like yfinance's 1h bars:
+  09:30-10:30, 10:30-11:30, ..., 14:30-15:30, 15:30-16:00 (half bar) -> 7 bars per full day;
+  on a 13:00 ET early-close day only 09:30-13:00 is aggregated -> 4 bars (last one 12:30-13:00).
+  Aggregation: open=first, high=max, low=min, close=last, volume=sum, over the 30m bars present.
+  ``--timeframe 1Hour`` keeps Alpaca's raw clock-aligned hourly bars (09:00-10:00 ET bar = 09:30-10:00
+  content after the session filter); its files are tagged ``1hclock`` so the two never mix.
 
-출력 규약(기존 yfinance CSV = parse_chart.ipynb 와 동일)
-- 열: ``Date,open,high,low,close,volume`` (model/preprocessing.py ``read_price_csv`` 가 읽는 원시 OHLCV; 라벨/지표는
-  로더가 다시 계산하므로 저장하지 않는다).
-- ``Date`` 는 UTC 기준 봉 시작 시각, 'YYYY-MM-DD HH:MM:SS' tz 없는 문자열(기존 파일과 동일; 내부에서는 tz-aware UTC).
-- 파일명: ``{SYMBOL}_1h_alpaca_{start}_{end}.csv`` — yfinance 파일과 섞이지 않는다.
+Label convention (identical to the existing yfinance CSVs)
+---------------------------------------------------------
+``Date`` = bar start converted to UTC, **floored to the hour**, written as a naive string
+``YYYY-MM-DD HH:MM:SS``. So the 09:30 ET bar is labelled 13:00 (EDT) / 14:00 (EST) and a full day
+has labels 13..19 UTC in summer and 14..20 UTC in winter. Downstream code treats both sources the same.
+
+Incremental resume
+------------------
+An existing file of the same symbol/start/timeframe (any end date) is reused: every row of its last
+stored New-York trading date is dropped and refetched from that date's 00:00 ET (the day may have been
+stored mid-session), then rows are merged and the file is renamed to the new end date.
+With ``adjustment=all`` prices are adjusted as of the fetch time: after a later split/dividend the old
+rows are on a different basis, so re-download with ``--refresh``.
+
+Credentials: ``ALPACA_API_KEY`` / ``ALPACA_SECRET_KEY`` from the environment (``--env-file`` is read
+first, never overriding real env vars). They are only sent as HTTP headers and are never printed or put
+in exceptions.
 """
-
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import glob
 import os
 import re
 import sys
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
-BASE_URL = "https://data.alpaca.markets/v2/stocks/bars"
-COLUMNS = ["Date", "open", "high", "low", "close", "volume"]
-MARKET_TZ = "America/New_York"
-SOURCE_TAG = "alpaca"
-TIMEFRAME_TAG = {"1Hour": "1h"}
-_END_RX = re.compile(r"_(\d{4}-\d{2}-\d{2})\.csv$")
+# ---- repo-specific settings (the only lines that differ between repositories) ----
+DEFAULT_OUT_DIR = 'data'
+WRITE_INDICATORS = False  # raw OHLCV only (model/preprocessing.py recomputes features/labels)
+# -----------------------------------------------------------------------------------
+
+BASE_URL = 'https://data.alpaca.markets'
+BARS_PATH = '/v2/stocks/bars'
+MARKET_TZ = 'America/New_York'
+SOURCE_TAG = 'alpaca'
+PAGE_LIMIT = 10000
+MAX_RETRIES = 6
+SIP_DELAY = pd.Timedelta(minutes=16)  # free plan: no SIP data from the last 15 minutes
+OHLCV = ['open', 'high', 'low', 'close', 'volume']
+INDICATORS = ['macd', 'signal_line', 'macd_hist', 'sma_10', 'sma_20', 'sma_50',
+              'upper_band', 'lower_band', 'bollinger_width', 'rsi']
+DATE_FMT = '%Y-%m-%d %H:%M:%S'
+SESSION_OPEN_MIN = 9 * 60 + 30   # 09:30 ET
+SESSION_CLOSE_MIN = 16 * 60      # 16:00 ET
+EARLY_CLOSE_MIN = 13 * 60        # 13:00 ET
+# --timeframe value -> (Alpaca API timeframe, file-name tag)
+TIMEFRAMES = {'1h': ('30Min', '1h'), '1Hour': ('1Hour', '1hclock')}
 
 
-class AlpacaConfigError(RuntimeError):
-    """키 누락 등 설정 오류(메시지에 비밀값을 넣지 않는다)."""
+class AlpacaError(RuntimeError):
+    """Fetch failure. Messages never contain credentials."""
 
 
-class AlpacaHTTPError(RuntimeError):
-    pass
+class AlpacaAuthError(AlpacaError):
+    """HTTP 401/403 (keys or subscription)."""
+
+    def __init__(self, status: int):
+        super().__init__(f"Alpaca rejected the credentials/subscription (HTTP {status}); "
+                         "check the keys and that the feed (sip/iex) and time range are allowed for your plan.")
+        self.status = status
 
 
-def load_credentials(env: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
-    """환경변수(필요하면 .env)에서 키를 읽는다. 없으면 어떤 변수가 빠졌는지만 알린다."""
-    if env is None:
-        try:
-            from dotenv import load_dotenv  # 선택 의존성
+# --------------------------------------------------------------------------- credentials
 
-            load_dotenv()
-        except ImportError:
-            pass
-        env = os.environ
-    key, secret = env.get("ALPACA_API_KEY", "").strip(), env.get("ALPACA_SECRET_KEY", "").strip()
-    missing = [n for n, v in (("ALPACA_API_KEY", key), ("ALPACA_SECRET_KEY", secret)) if not v]
+def load_dotenv(path: str = '.env') -> None:
+    """Minimal ``KEY=VALUE`` .env reader (no dependency); never overrides real environment variables."""
+    if not path or not os.path.isfile(path):
+        return
+    with open(path, encoding='utf-8-sig') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, _, value = line.partition('=')
+            key = key.strip().removeprefix('export ').strip()
+            value = value.strip().strip('"').strip("'")
+            if key and value:
+                os.environ.setdefault(key, value)
+
+
+def get_credentials() -> tuple[str, str]:
+    key = os.environ.get('ALPACA_API_KEY', '').strip()
+    secret = os.environ.get('ALPACA_SECRET_KEY', '').strip()
+    missing = [n for n, v in (('ALPACA_API_KEY', key), ('ALPACA_SECRET_KEY', secret)) if not v]
     if missing:
-        raise AlpacaConfigError(
-            f"Alpaca 키가 없습니다: 환경변수 {', '.join(missing)} 을(를) 설정하세요 "
-            "(.env.example 참고, README 'Alpaca 시간봉 수집' 절)."
+        raise AlpacaError(
+            f"Missing Alpaca credentials: set {', '.join(missing)} as environment variables "
+            "(or in a git-ignored .env; see .env.example)."
         )
     return key, secret
 
 
-def _utc(ts) -> pd.Timestamp:
-    ts = pd.Timestamp(ts)
-    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+# --------------------------------------------------------------------------- HTTP
+
+def _utc_now() -> pd.Timestamp:
+    return pd.Timestamp(dt.datetime.now(dt.timezone.utc))
 
 
-def resolve_end(end: str, now: Optional[datetime] = None) -> pd.Timestamp:
-    """'today' = 지금-16분(무료 SIP 15분 지연 제한 회피); 날짜 = 그 날 끝(다음날 00:00 UTC, 미래면 지금-16분)."""
-    cap = _utc(now or datetime.now(timezone.utc)) - timedelta(minutes=16)
-    if end == "today":
-        return cap
-    return min(_utc(end) + pd.Timedelta(days=1), cap)
+def _iso(ts: pd.Timestamp) -> str:
+    return ts.tz_convert('UTC').strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def chunks(start: pd.Timestamp, end: pd.Timestamp, unit: str = "year") -> Iterator[Tuple[pd.Timestamp, pd.Timestamp]]:
-    """[start, end) 를 달력 연/월 경계로 자른다."""
-    cur = start
-    while cur < end:
-        floor = cur.normalize()
-        if unit == "month":
-            nxt = floor.replace(day=1) + pd.DateOffset(months=1)
-        else:
-            nxt = floor.replace(month=1, day=1) + pd.DateOffset(years=1)
-        nxt = min(nxt, end)
-        yield cur, nxt
-        cur = nxt
+def _get(session, params: dict, headers: dict, sleep=time.sleep) -> dict:
+    """GET one page; retry 429/5xx with exponential backoff (honours ``Retry-After``)."""
+    for attempt in range(MAX_RETRIES + 1):
+        resp = session.get(BASE_URL + BARS_PATH, params=params, headers=headers, timeout=60)
+        status = resp.status_code
+        if status == 200:
+            return resp.json()
+        if status in (401, 403):
+            raise AlpacaAuthError(status)
+        if status == 429 or status >= 500:
+            if attempt == MAX_RETRIES:
+                raise AlpacaError(f"Alpaca still returned HTTP {status} after {MAX_RETRIES} retries.")
+            retry_after = (getattr(resp, 'headers', None) or {}).get('Retry-After')
+            try:
+                delay = float(retry_after)
+            except (TypeError, ValueError):
+                delay = min(2.0 ** attempt, 60.0)
+            sleep(delay)
+            continue
+        raise AlpacaError(f"Alpaca request failed (HTTP {status}).")
+    raise AlpacaError("unreachable")  # pragma: no cover
 
 
-class AlpacaBarsClient:
-    """얇은 REST 클라이언트: 페이지네이션 + 429/5xx 지수 백오프. ``session``/``sleep`` 은 테스트에서 주입."""
+def fetch_raw_bars(session, symbol: str, start: pd.Timestamp, end: pd.Timestamp, *, timeframe='30Min',
+                   adjustment='all', feed='sip', headers: dict, sleep=time.sleep, now=None) -> list[dict]:
+    """All raw bar dicts of ``symbol`` in ``[start, end)``, following ``next_page_token``.
 
-    def __init__(self, key: str, secret: str, session=None, sleep: Callable[[float], None] = time.sleep,
-                 max_retries: int = 6, backoff: float = 2.0, base_url: str = BASE_URL):
-        if session is None:
-            import requests  # 선택 의존성: uv pip install -r pyproject.toml --extra alpaca
-
-            session = requests.Session()
-        self._session = session
-        self._headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
-        self._sleep, self._max_retries, self._backoff, self._url = sleep, max_retries, backoff, base_url
-
-    def _get(self, params: Dict[str, object]) -> dict:
-        for attempt in range(self._max_retries + 1):
-            resp = self._session.get(self._url, headers=self._headers, params=params, timeout=30)
-            status = resp.status_code
-            if status == 200:
-                return resp.json()
-            if status in (429, 500, 502, 503, 504) and attempt < self._max_retries:
-                delay = self._backoff * (2 ** attempt)
-                try:
-                    ra = (getattr(resp, "headers", None) or {}).get("Retry-After")
-                    delay = float(ra) if ra is not None else delay
-                except (TypeError, ValueError):
-                    pass
-                self._sleep(min(delay, 120.0))
-                continue
-            if status in (401, 403):
-                raise AlpacaHTTPError(f"Alpaca 인증 실패(HTTP {status}): 키/권한(feed 구독)을 확인하세요.")
-            raise AlpacaHTTPError(f"Alpaca 요청 실패: HTTP {status} {str(getattr(resp, 'text', ''))[:200]}")
-        raise AlpacaHTTPError("재시도 한도 초과")  # pragma: no cover
-
-    def fetch_bars(self, symbol: str, start: pd.Timestamp, end: pd.Timestamp, timeframe: str = "1Hour",
-                   adjustment: str = "all", feed: str = "iex", limit: int = 10000) -> List[dict]:
-        params: Dict[str, object] = {
-            "symbols": symbol, "timeframe": timeframe, "adjustment": adjustment, "feed": feed,
-            "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "limit": limit, "sort": "asc",
-        }
-        out: List[dict] = []
-        while True:
-            data = self._get(params)
-            out.extend((data.get("bars") or {}).get(symbol, []))
-            token = data.get("next_page_token")
-            if not token:
-                return out
-            params = {**params, "page_token": token}
-
-
-def bars_to_frame(bars: Sequence[dict]) -> pd.DataFrame:
-    """API 봉 -> 기존 스키마 DataFrame(Date 는 tz-aware UTC)."""
-    if not bars:
-        df = pd.DataFrame({c: pd.Series(dtype="float64") for c in COLUMNS})
-        df["Date"] = pd.to_datetime(df["Date"], utc=True)
-        return df
-    df = pd.DataFrame(list(bars)).rename(
-        columns={"t": "Date", "o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
-    df["Date"] = pd.to_datetime(df["Date"], utc=True)
-    return df[COLUMNS]
-
-
-def regular_session_only(df: pd.DataFrame) -> pd.DataFrame:
-    """미국 정규장 봉만 남긴다: 뉴욕 시각 평일, 봉 시작 시(hour) 9..15.
-
-    Alpaca 1Hour 봉은 시계 정렬(09:00,10:00..15:00 ET). 기존 yfinance CSV(09:30 시작 봉을 floor('h'))도
-    UTC 로 환산하면 13~20시(서머 13~19시)로 같은 시(hour) 라벨이다.
+    SIP + HTTP 403 + ``end`` within the last 16 minutes -> retried once with ``end = now - 16min``.
     """
-    et = df["Date"].dt.tz_convert(MARKET_TZ)
-    return df[(et.dt.day_of_week < 5) & (et.dt.hour >= 9) & (et.dt.hour <= 15)]
+    params = {
+        'symbols': symbol, 'timeframe': timeframe, 'adjustment': adjustment, 'feed': feed,
+        'start': _iso(start), 'end': _iso(end), 'limit': PAGE_LIMIT, 'sort': 'asc',
+    }
+    capped = False
+    bars: list[dict] = []
+    while True:
+        try:
+            body = _get(session, params, headers, sleep)
+        except AlpacaAuthError as e:
+            cap = (now if now is not None else _utc_now()) - SIP_DELAY
+            if e.status != 403 or feed != 'sip' or capped or end <= cap:
+                raise
+            if start >= cap:
+                return []
+            capped, end, bars = True, cap, []  # restart this range with the delayed end
+            params = {k: v for k, v in params.items() if k != 'page_token'} | {'end': _iso(cap)}
+            continue
+        bars.extend((body.get('bars') or {}).get(symbol) or [])
+        token = body.get('next_page_token')
+        if not token:
+            return bars
+        params = {**params, 'page_token': token}
 
 
-def clean(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.dropna(subset=COLUMNS).drop_duplicates(subset="Date", keep="last")
-    return df.sort_values("Date").reset_index(drop=True)
+def year_chunks(start: pd.Timestamp, end: pd.Timestamp) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Split ``[start, end)`` at calendar-year boundaries (UTC)."""
+    chunks, cur = [], start
+    while cur < end:
+        nxt = min(pd.Timestamp(year=cur.year + 1, month=1, day=1, tz='UTC'), end)
+        chunks.append((cur, nxt))
+        cur = nxt
+    return chunks
 
 
-def write_csv(df: pd.DataFrame, path: str) -> None:
+# --------------------------------------------------------------------------- session rules
+
+def _thanksgiving(year: int) -> dt.date:
+    first = dt.date(year, 11, 1)
+    return first + dt.timedelta(days=(3 - first.weekday()) % 7 + 21)
+
+
+def is_early_close(day: dt.date) -> bool:
+    """NYSE 13:00 ET closes: July 3 and Dec 24 (Mon-Thu), and the day after Thanksgiving."""
+    if day.weekday() <= 3 and (day.month, day.day) in ((7, 3), (12, 24)):
+        return True
+    return day == _thanksgiving(day.year) + dt.timedelta(days=1)
+
+
+def _session_mask(index: pd.DatetimeIndex, clock_hours: bool) -> pd.Series:
+    """True for bars inside the regular session (weekday, 09:30 <= start < close ET)."""
+    et = index.tz_convert(MARKET_TZ)
+    minutes = et.hour * 60 + et.minute
+    close = pd.Index([EARLY_CLOSE_MIN if is_early_close(d) else SESSION_CLOSE_MIN for d in et.date])
+    if clock_hours:  # a clock-aligned bar starting at 09:00 holds the 09:30-10:00 trades
+        ok = (minutes + 60 > SESSION_OPEN_MIN) & (minutes < close)
+    else:
+        ok = (minutes >= SESSION_OPEN_MIN) & (minutes < close)
+    return pd.Series((et.day_of_week < 5) & ok, index=index)
+
+
+# --------------------------------------------------------------------------- transform
+
+def _empty() -> pd.DataFrame:
+    return pd.DataFrame({c: pd.Series(dtype='float64') for c in OHLCV},
+                        index=pd.DatetimeIndex([], tz='UTC', name='Date'))
+
+
+def bars_to_frame(bars: list[dict]) -> pd.DataFrame:
+    """Raw Alpaca bars -> OHLCV frame indexed by the exact tz-aware UTC bar start."""
+    if not bars:
+        return _empty()
+    df = pd.DataFrame(bars).rename(columns={'t': 'Date', 'o': 'open', 'h': 'high', 'l': 'low',
+                                            'c': 'close', 'v': 'volume'})
+    df['Date'] = pd.to_datetime(df['Date'], utc=True)
+    df = df[['Date'] + OHLCV].drop_duplicates('Date', keep='last')
+    return df.set_index('Date').sort_index()
+
+
+def resample_session_hourly(df30: pd.DataFrame) -> pd.DataFrame:
+    """30m bars -> 09:30-anchored regular-session hourly bars labelled by UTC start floored to the hour.
+
+    Bars outside the regular session (pre/post market, after an early close, weekends) are dropped.
+    Each 30m bar belongs to the hour bucket starting at the latest preceding HH:30 ET; because New York
+    offsets are whole hours, that bucket start is ``t - ((minute_ET - 30) mod 60)`` in UTC as well.
+    """
+    if df30.empty:
+        return _empty()
+    df = df30[_session_mask(df30.index, clock_hours=False).to_numpy()].sort_index()
+    if df.empty:
+        return _empty()
+    et = df.index.tz_convert(MARKET_TZ)
+    offset = pd.to_timedelta(((et.hour * 60 + et.minute - SESSION_OPEN_MIN) % 60).to_numpy(), unit='min')
+    label = (df.index - offset).floor('h')
+    out = df.groupby(label).agg(open=('open', 'first'), high=('high', 'max'), low=('low', 'min'),
+                                close=('close', 'last'), volume=('volume', 'sum'))
+    out.index = pd.DatetimeIndex(out.index, name='Date')
+    return out
+
+
+def clock_hourly(df60: pd.DataFrame, regular_only: bool = True) -> pd.DataFrame:
+    """Raw clock-aligned 1Hour bars (optional session filter), labels floored to the hour."""
+    if regular_only and len(df60):
+        df60 = df60[_session_mask(df60.index, clock_hours=True).to_numpy()]
+    out = df60.copy()
+    out.index = pd.DatetimeIndex(out.index.floor('h'), name='Date')
+    return out[~out.index.duplicated(keep='last')]
+
+
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Same indicator formulas as ``data/fetch_data.py`` (no back-fill; warm-up stays NaN)."""
     out = df.copy()
-    out["Date"] = out["Date"].dt.tz_convert("UTC").dt.strftime("%Y-%m-%d %H:%M:%S")
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    out.to_csv(path, index=False)
+    close = out['close']
+    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    out['macd'] = macd
+    out['signal_line'] = macd.ewm(span=9, adjust=False).mean()
+    out['macd_hist'] = out['macd'] - out['signal_line']
+    for w in (10, 20, 50):
+        out[f'sma_{w}'] = close.rolling(w).mean()
+    sma20, std20 = out['sma_20'], close.rolling(20).std()
+    out['upper_band'] = sma20 + std20 * 2
+    out['lower_band'] = sma20 - std20 * 2
+    out['bollinger_width'] = out['upper_band'] - out['lower_band']
+    delta = close.diff()
+    gain = delta.where(delta > 0, 0).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
+    out['rsi'] = 100 - 100 / (1 + gain / loss)
+    return out[OHLCV + INDICATORS]
 
 
 def read_existing(path: str) -> pd.DataFrame:
     df = pd.read_csv(path)
-    df["Date"] = pd.to_datetime(df["Date"], utc=True)
-    return df[COLUMNS]
+    df['Date'] = pd.to_datetime(df['Date'], utc=True)  # naive in file == UTC
+    return df.set_index('Date').sort_index()[OHLCV]
 
 
-def output_path(out_dir: str, symbol: str, start: str, end_label: str, timeframe: str = "1Hour") -> str:
-    return os.path.join(out_dir, f"{symbol}_{TIMEFRAME_TAG[timeframe]}_{SOURCE_TAG}_{start}_{end_label}.csv")
+def write_csv(df: pd.DataFrame, path: str, indicators: bool = WRITE_INDICATORS) -> None:
+    out = add_indicators(df) if indicators else df[OHLCV].copy()
+    out['volume'] = out['volume'].round().astype('int64')
+    out.index = out.index.tz_convert('UTC').tz_localize(None).strftime(DATE_FMT)
+    out.index.name = 'Date'
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    out.reset_index().to_csv(path, index=False, float_format='%.8g')
 
 
-def find_existing(out_dir: str, symbol: str, start: str, timeframe: str = "1Hour") -> Optional[str]:
-    """같은 symbol/start 의 기존 alpaca 파일 중 end 가 가장 늦은 것(이어받기 대상)."""
-    pat = os.path.join(out_dir, f"{symbol}_{TIMEFRAME_TAG[timeframe]}_{SOURCE_TAG}_{start}_*.csv")
-    found = sorted((m.group(1), p) for p in glob.glob(pat) if (m := _END_RX.search(p)))
+# --------------------------------------------------------------------------- orchestration
+
+def output_path(out_dir: str, symbol: str, start: pd.Timestamp, end_label: str, timeframe='1h') -> str:
+    tag = TIMEFRAMES[timeframe][1]
+    return os.path.join(out_dir, f"{symbol}_{tag}_{SOURCE_TAG}_{start:%Y-%m-%d}_{end_label}.csv")
+
+
+def find_resume_file(out_dir: str, symbol: str, start: pd.Timestamp, timeframe='1h') -> str | None:
+    """Existing file of the same symbol/start/timeframe with the latest end date."""
+    tag = TIMEFRAMES[timeframe][1]
+    pattern = os.path.join(out_dir, f"{symbol}_{tag}_{SOURCE_TAG}_{start:%Y-%m-%d}_*.csv")
+    rx = re.compile(r'_(\d{4}-\d{2}-\d{2})\.csv$')
+    found = sorted((m.group(1), p) for p in glob.glob(pattern) if (m := rx.search(p)))
     return found[-1][1] if found else None
 
 
-def fetch_symbol(client: AlpacaBarsClient, symbol: str, start: str, end: str, out_dir: str, *,
-                 timeframe: str = "1Hour", adjustment: str = "all", feed: str = "iex",
-                 session_only: bool = True, chunk: str = "year", resume: bool = True,
-                 now: Optional[datetime] = None) -> Tuple[str, int]:
-    """한 종목을 받아 CSV 로 저장. (경로, 새로 추가된 행 수) 반환."""
-    end_ts = resolve_end(end, now)
-    end_label = end_ts.strftime("%Y-%m-%d") if end == "today" else end
-    start_ts = _utc(start)
-    old_path = find_existing(out_dir, symbol, start, timeframe) if resume else None
-    old = pd.DataFrame()
-    if old_path:
-        old = read_existing(old_path)
-        if len(old):
-            start_ts = max(start_ts, old["Date"].max() + pd.Timedelta(seconds=1))
-    frames = []
-    for a, b in chunks(start_ts, end_ts, chunk):
-        df = bars_to_frame(client.fetch_bars(symbol, a, b, timeframe, adjustment, feed))
-        if session_only and len(df):
-            df = regular_session_only(df)
-        if len(df):
-            frames.append(df)
-    parts = ([old] if len(old) else []) + frames
-    if not parts:
-        print(f"{symbol}: 받은 봉이 없습니다(기간/feed 확인). 파일을 쓰지 않았습니다.", file=sys.stderr)
-        return output_path(out_dir, symbol, start, end_label, timeframe), 0
-    merged = clean(pd.concat(parts, ignore_index=True))
-    path = output_path(out_dir, symbol, start, end_label, timeframe)
-    write_csv(merged, path)
-    if old_path and os.path.abspath(old_path) != os.path.abspath(path):
-        os.remove(old_path)  # 이 도구가 만든 이전 end 이름 파일만 정리
-    return path, len(merged) - len(old)
+def _et_midnight_utc(ts: pd.Timestamp) -> pd.Timestamp:
+    """00:00 America/New_York of ``ts``'s New-York date, as UTC."""
+    day = ts.tz_convert(MARKET_TZ).date()
+    return pd.Timestamp(day).tz_localize(MARKET_TZ).tz_convert('UTC')
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Alpaca 1h bar fetcher (yfinance 와 다른 파일명/출처 태그).")
-    p.add_argument("--symbols", nargs="+", required=True)
-    p.add_argument("--start", required=True, help="YYYY-MM-DD")
-    p.add_argument("--end", default="today", help="YYYY-MM-DD 또는 today")
-    p.add_argument("--out", default="data", help="출력 디렉터리")
-    p.add_argument("--timeframe", default="1Hour", choices=sorted(TIMEFRAME_TAG))
-    p.add_argument("--adjustment", default="all", choices=["raw", "split", "dividend", "all"],
-                   help="all = 분할+배당 보정(기본; yfinance auto_adjust 와 같은 기준)")
-    p.add_argument("--feed", default="iex", choices=["iex", "sip"], help="무료 플랜은 iex, sip 은 유료")
-    p.add_argument("--all-hours", action="store_true", help="정규장 필터를 끈다(프리/애프터 포함)")
-    p.add_argument("--chunk", default="year", choices=["year", "month"])
-    p.add_argument("--no-resume", action="store_true", help="기존 파일을 무시하고 처음부터 다시 받는다")
-    return p.parse_args(argv)
+def fetch_symbol(session, symbol: str, start: pd.Timestamp, end: pd.Timestamp, out_dir: str, *, headers: dict,
+                 end_label: str | None = None, timeframe='1h', adjustment='all', feed='sip', regular_only=True,
+                 refresh=False, sleep=time.sleep, now=None) -> str:
+    """Fetch (incrementally) one symbol into ``[start, end)`` labels and write its CSV; returns the path."""
+    api_tf = TIMEFRAMES[timeframe][0]
+    end_label = end_label or f"{end - pd.Timedelta(days=1):%Y-%m-%d}"
+    target = output_path(out_dir, symbol, start, end_label, timeframe)
+    old_path = None if refresh else find_resume_file(out_dir, symbol, start, timeframe)
+    existing = read_existing(old_path) if old_path else _empty()
+    fetch_from = start
+    if len(existing):
+        # The last stored day may be partial (fetched mid-session): drop it and refetch the whole day.
+        fetch_from = max(start, _et_midnight_utc(existing.index[-1]))
+        existing = existing[existing.index < fetch_from]
+
+    raw = []
+    for c_start, c_end in year_chunks(fetch_from, end):
+        raw.extend(fetch_raw_bars(session, symbol, c_start, c_end, timeframe=api_tf, adjustment=adjustment,
+                                  feed=feed, headers=headers, sleep=sleep, now=now))
+    new = bars_to_frame(raw)
+    new = resample_session_hourly(new) if timeframe == '1h' else clock_hourly(new, regular_only)
+    df = pd.concat([f for f in (existing, new) if len(f)]) if len(existing) or len(new) else _empty()
+    if df.empty:
+        raise AlpacaError(f"No bars returned for {symbol} in the requested range (feed={feed}).")
+    df = df[~df.index.duplicated(keep='last')].sort_index()  # newer fetch overrides stored rows
+    df = df[(df.index >= start) & (df.index < end)]
+    write_csv(df, target)
+    if old_path and os.path.abspath(old_path) != os.path.abspath(target) and os.path.isfile(old_path):
+        os.remove(old_path)  # our own superseded output (same symbol/start/timeframe, older end date)
+    return target
 
 
-def main(argv: Optional[Sequence[str]] = None, client: Optional[AlpacaBarsClient] = None) -> int:
-    a = parse_args(argv)
-    if client is None:
-        try:
-            client = AlpacaBarsClient(*load_credentials())
-        except AlpacaConfigError as e:
-            print(f"오류: {e}", file=sys.stderr)
-            return 2
-    for sym in a.symbols:
-        path, added = fetch_symbol(client, sym.upper(), a.start, a.end, a.out, timeframe=a.timeframe,
-                                   adjustment=a.adjustment, feed=a.feed, session_only=not a.all_hours,
-                                   chunk=a.chunk, resume=not a.no_resume)
-        print(f"{sym}: +{added} rows -> {path}")
-    return 0
+def parse_range(start_text: str, end_text: str, now=None) -> tuple[pd.Timestamp, pd.Timestamp, str]:
+    """``--start`` (UTC date) and inclusive ``--end`` (date or 'today') -> (start, exclusive end, end label)."""
+    start = pd.Timestamp(start_text, tz='UTC')
+    if end_text.lower() == 'today':
+        today = (now if now is not None else _utc_now()).tz_convert('UTC').normalize()
+        end_day = today.tz_localize(None)
+    else:
+        end_day = pd.Timestamp(end_text)
+    end = pd.Timestamp(end_day, tz='UTC') + pd.Timedelta(days=1)
+    if start >= end:
+        raise AlpacaError('--start must not be after --end')
+    return start, end, f"{end_day:%Y-%m-%d}"
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def main(argv=None, session=None, now=None) -> list[str]:
+    p = argparse.ArgumentParser(description="Fetch hourly bars from Alpaca Market Data into CSVs.")
+    p.add_argument('--symbols', nargs='+', required=True)
+    p.add_argument('--start', default='2016-01-01', help='YYYY-MM-DD (UTC)')
+    p.add_argument('--end', default='today', help="YYYY-MM-DD (inclusive) or 'today'")
+    p.add_argument('--out', default=DEFAULT_OUT_DIR, help='output directory')
+    p.add_argument('--timeframe', default='1h', choices=sorted(TIMEFRAMES),
+                   help="1h = 09:30-anchored session bars from 30Min (default); 1Hour = raw clock-aligned bars")
+    p.add_argument('--adjustment', default='all', choices=['raw', 'split', 'dividend', 'all'])
+    p.add_argument('--feed', default='sip', choices=['sip', 'iex'])
+    p.add_argument('--include-extended', '--all-hours', action='store_true',
+                   help='keep pre/post-market bars (only with --timeframe 1Hour)')
+    p.add_argument('--refresh', '--no-resume', action='store_true',
+                   help='ignore existing files and refetch everything')
+    p.add_argument('--env-file', default='.env', help='KEY=VALUE file read before the environment check')
+    args = p.parse_args(argv)
+    if args.include_extended and args.timeframe == '1h':
+        p.error('--include-extended needs --timeframe 1Hour (1h bars are regular-session by definition)')
+
+    load_dotenv(args.env_file)
+    key, secret = get_credentials()
+    headers = {'APCA-API-KEY-ID': key, 'APCA-API-SECRET-KEY': secret}
+    start, end, end_label = parse_range(args.start, args.end, now)
+    if session is None:
+        import requests
+        session = requests.Session()
+
+    paths = []
+    for sym in args.symbols:
+        path = fetch_symbol(session, sym.upper(), start, end, args.out, headers=headers, end_label=end_label,
+                            timeframe=args.timeframe, adjustment=args.adjustment, feed=args.feed,
+                            regular_only=not args.include_extended, refresh=args.refresh, now=now)
+        print(f"{sym.upper()}: wrote {path}")
+        paths.append(path)
+    return paths
+
+
+if __name__ == '__main__':
+    if __package__ in (None, ''):  # `python data/fetch_alpaca.py` works as well as `-m data.fetch_alpaca`
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+    try:
+        main()
+    except AlpacaError as e:
+        sys.exit(f"error: {e}")

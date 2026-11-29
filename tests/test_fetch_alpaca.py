@@ -1,158 +1,308 @@
-"""data/fetch_alpaca.py 테스트. 네트워크 호출 없음(가짜 session 주입)."""
+"""data/fetch_alpaca.py tests. All HTTP is mocked (no network, no real keys)."""
 import os
 import sys
 
 import pandas as pd
 import pytest
 
+# ---- repo-specific loader (the only block that differs between repositories) ----
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
-    sys.path.append(ROOT)  # `data.fetch_alpaca` import (model/ 보다 뒤에 둬서 model.py 를 가리지 않는다)
+    sys.path.append(ROOT)  # `data.fetch_alpaca` import (after model/ so it does not shadow model.py)
 
 from data import fetch_alpaca as fa  # noqa: E402
 from model import ModelConfig  # noqa: E402
 from preprocessing import read_price_csv  # noqa: E402
 
 
-class FakeResp:
-    def __init__(self, status=200, payload=None, headers=None):
-        self.status_code, self._p, self.headers, self.text = status, payload or {}, headers or {}, "err"
+def load_with_repo_loader(path):
+    return read_price_csv(path, ModelConfig())
+# -----------------------------------------------------------------------------------
+
+H = {'APCA-API-KEY-ID': 'k', 'APCA-API-SECRET-KEY': 's'}
+ET = 'America/New_York'
+
+
+class Resp:
+    def __init__(self, status=200, body=None, headers=None):
+        self.status_code, self._body, self.headers, self.text = status, body or {}, headers or {}, 'err'
 
     def json(self):
-        return self._p
+        return self._body
 
 
 class FakeSession:
-    """응답 큐를 순서대로 돌려주고 호출 params 를 기록한다."""
+    """Returns queued responses in order (or calls ``handler(params)``) and records params."""
 
-    def __init__(self, responses):
-        self.responses, self.calls = list(responses), []
+    def __init__(self, responses=None, handler=None):
+        self.responses, self.handler, self.calls = list(responses or []), handler, []
 
-    def get(self, url, headers=None, params=None, timeout=None):
+    def get(self, url, params=None, headers=None, timeout=None):
         self.calls.append(dict(params))
+        if self.handler is not None:
+            return self.handler(dict(params))
         return self.responses.pop(0)
 
 
-def bar(ts, px=100.0):
-    return {"t": ts, "o": px, "h": px + 1, "l": px - 1, "c": px + 0.5, "v": 1000, "n": 5, "vw": px}
+def page(sym, bars, token=None):
+    return Resp(200, {'bars': {sym: bars}, 'next_page_token': token})
 
 
-def make_client(responses, sleeps=None):
-    s = FakeSession(responses)
-    c = fa.AlpacaBarsClient("KEYID-SECRET-1", "SECRET-VALUE-2", session=s,
-                            sleep=(sleeps.append if sleeps is not None else (lambda _: None)))
-    return c, s
+def et_bar(day, hhmm, o, h, l, c, v):
+    ts = pd.Timestamp(f'{day} {hhmm}', tz=ET).tz_convert('UTC')
+    return {'t': ts.strftime('%Y-%m-%dT%H:%M:%SZ'), 'o': o, 'h': h, 'l': l, 'c': c, 'v': v}
 
 
-# 2024-01-02(겨울, ET=UTC-5): 09:00 ET=14:00Z ... 15:00 ET=20:00Z, 그리고 정규장 밖 04:00 ET=09:00Z, 16:00 ET=21:00Z
-DAY1_REG = [f"2024-01-02T{h:02d}:00:00Z" for h in range(14, 21)]
-DAY1_OFF = ["2024-01-02T09:00:00Z", "2024-01-02T21:00:00Z"]
+def day_30m(day, last='15:30', pre_post=True, base=100.0):
+    """Hand-built 30m bars of one day: bar k (from 09:30) has o=base+k, h=o+0.5, l=o-0.5, c=o+0.25, v=10*(k+1).
+
+    With ``pre_post`` also 08:00-09:00 pre-market and 16:00-17:30 post-market bars (must be dropped).
+    """
+    times = pd.date_range(f'{day} 09:30', f'{day} {last}', freq='30min')
+    bars = []
+    if pre_post:
+        bars += [et_bar(day, t, 1, 1, 1, 1, 999) for t in ('08:00', '08:30', '09:00')]
+    for k, t in enumerate(times):
+        o = base + k
+        bars.append(et_bar(day, t.strftime('%H:%M'), o, o + 0.5, o - 0.5, o + 0.25, 10 * (k + 1)))
+    if pre_post:
+        bars += [et_bar(day, t, 1, 1, 1, 1, 999) for t in ('16:00', '16:30', '17:00', '17:30')]
+    return bars
 
 
-def test_pagination_concatenates_pages():
-    c, s = make_client([
-        FakeResp(payload={"bars": {"AAPL": [bar(DAY1_REG[0]), bar(DAY1_REG[1])]}, "next_page_token": "tok1"}),
-        FakeResp(payload={"bars": {"AAPL": [bar(DAY1_REG[2])]}, "next_page_token": None}),
-    ])
-    bars = c.fetch_bars("AAPL", pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2024-02-01", tz="UTC"))
-    assert [b["t"] for b in bars] == DAY1_REG[:3]
-    assert "page_token" not in s.calls[0] and s.calls[1]["page_token"] == "tok1"
-    assert s.calls[0]["adjustment"] == "all" and s.calls[0]["feed"] == "iex" and s.calls[0]["timeframe"] == "1Hour"
+def expected_hourly(n30, base=100.0):
+    """Expected 09:30-anchored aggregation of ``day_30m`` (pairs of 30m bars, last may be single)."""
+    rows = []
+    for k in range(0, n30, 2):
+        ks = [k] if k + 1 >= n30 else [k, k + 1]
+        rows.append((base + ks[0], base + ks[-1] + 0.5, base + ks[0] - 0.5, base + ks[-1] + 0.25,
+                     sum(10 * (j + 1) for j in ks)))
+    return rows
+
+
+def labels(df):
+    return list(df.index.tz_convert('UTC').strftime('%Y-%m-%d %H:%M:%S'))
+
+
+# --------------------------------------------------------------------------- resampling
+
+@pytest.mark.parametrize('day,first_utc_hour', [('2025-08-11', 13), ('2025-01-13', 14)])
+def test_resample_full_day_dst_and_est(day, first_utc_hour):
+    out = fa.resample_session_hourly(fa.bars_to_frame(day_30m(day)))
+    assert labels(out) == [f'{day} {h:02d}:00:00' for h in range(first_utc_hour, first_utc_hour + 7)]
+    got = list(out.itertuples(index=False, name=None))
+    assert got == expected_hourly(13)  # 13 x 30m (09:30..15:30) -> 6 full hours + 15:30-16:00 half bar
+    assert out['volume'].iloc[-1] == 130  # last bar = only the 15:30 30m bar
+
+
+def test_resample_early_close_day_drops_after_hours():
+    # 2025-11-28 = day after Thanksgiving, 13:00 ET close; feed still prints 13:00-15:30 extended trades.
+    day = '2025-11-28'
+    assert fa.is_early_close(pd.Timestamp(day).date())
+    bars = day_30m(day, last='15:30')  # 13:00+ bars here are post-close trades
+    out = fa.resample_session_hourly(fa.bars_to_frame(bars))
+    assert labels(out) == [f'{day} {h}:00:00' for h in (14, 15, 16, 17)]
+    assert list(out.itertuples(index=False, name=None)) == expected_hourly(7)  # 09:30..12:30 only
+    assert out['volume'].iloc[-1] == 70  # 12:30-13:00 half bar
+
+
+def test_resample_partial_bucket_uses_available_bars():
+    bars = [b for i, b in enumerate(day_30m('2025-08-11', pre_post=False)) if i != 1]  # 10:00 bar missing
+    out = fa.resample_session_hourly(fa.bars_to_frame(bars))
+    assert len(out) == 7 and out.iloc[0].tolist() == [100.0, 100.5, 99.5, 100.25, 10]
+
+
+def test_early_close_rules():
+    d = lambda s: pd.Timestamp(s).date()  # noqa: E731
+    assert fa.is_early_close(d('2024-07-03')) and fa.is_early_close(d('2024-12-24'))
+    assert fa.is_early_close(d('2016-11-25')) and fa.is_early_close(d('2018-12-24'))
+    assert not fa.is_early_close(d('2020-07-03'))  # Friday (holiday observed), not an early close
+    assert not fa.is_early_close(d('2021-12-24'))  # Friday
+    assert not fa.is_early_close(d('2025-08-11'))
+
+
+def test_label_convention_equals_existing_yfinance_csv(tmp_path):
+    # Verbatim label/close excerpt of the existing yfinance AAPL 1h CSV (2025-08-11, EDT; 2025-01-13, EST).
+    existing = ['2025-08-11 13:00:00', '2025-08-11 14:00:00', '2025-08-11 15:00:00', '2025-08-11 16:00:00',
+                '2025-08-11 17:00:00', '2025-08-11 18:00:00', '2025-08-11 19:00:00',
+                '2025-01-13 14:00:00', '2025-01-13 15:00:00', '2025-01-13 16:00:00', '2025-01-13 17:00:00',
+                '2025-01-13 18:00:00', '2025-01-13 19:00:00', '2025-01-13 20:00:00']
+    out = fa.resample_session_hourly(fa.bars_to_frame(day_30m('2025-08-11') + day_30m('2025-01-13')))
+    path = tmp_path / 'x.csv'
+    fa.write_csv(out, str(path))
+    assert sorted(pd.read_csv(path)['Date']) == sorted(existing)
+
+
+def test_clock_timeframe_keeps_raw_hour_bars():
+    day = '2025-08-11'
+    bars = [et_bar(day, f'{h:02d}:00', 1, 2, 0.5, 1.5, 7) for h in range(4, 20)]
+    out = fa.clock_hourly(fa.bars_to_frame(bars))
+    assert labels(out) == [f'{day} {h}:00:00' for h in range(13, 20)]  # 09:00..15:00 ET
+    assert len(fa.clock_hourly(fa.bars_to_frame(bars), regular_only=False)) == 16
+
+
+# --------------------------------------------------------------------------- HTTP
+
+def test_pagination_concatenates():
+    s = FakeSession([page('X', [et_bar('2024-03-01', '09:30', 1, 1, 1, 1, 1)], 'tok'),
+                     page('X', [et_bar('2024-03-01', '10:00', 1, 1, 1, 1, 1)])])
+    bars = fa.fetch_raw_bars(s, 'X', pd.Timestamp('2024-03-01', tz='UTC'), pd.Timestamp('2024-03-02', tz='UTC'),
+                             headers=H, sleep=lambda _: None)
+    assert len(bars) == 2 and s.calls[1]['page_token'] == 'tok' and 'page_token' not in s.calls[0]
 
 
 def test_429_backoff_then_success_and_retry_after():
     sleeps = []
-    c, s = make_client([
-        FakeResp(429), FakeResp(429, headers={"Retry-After": "7"}),
-        FakeResp(payload={"bars": {"AAPL": [bar(DAY1_REG[0])]}}),
-    ], sleeps)
-    bars = c.fetch_bars("AAPL", pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2024-02-01", tz="UTC"))
-    assert len(bars) == 1 and sleeps == [2.0, 7.0] and len(s.calls) == 3
+    s = FakeSession([Resp(429, headers={'Retry-After': '3'}), Resp(503), page('X', [])])
+    fa.fetch_raw_bars(s, 'X', pd.Timestamp('2024-01-01', tz='UTC'), pd.Timestamp('2024-01-02', tz='UTC'),
+                      headers=H, sleep=sleeps.append)
+    assert sleeps == [3.0, 2.0]
 
 
-def test_429_gives_up_after_max_retries():
-    sleeps = []
-    c, _ = make_client([FakeResp(429)] * 10, sleeps)
-    with pytest.raises(fa.AlpacaHTTPError):
-        c.fetch_bars("AAPL", pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2024-02-01", tz="UTC"))
-    assert len(sleeps) == 6
+def test_429_gives_up():
+    s = FakeSession([Resp(429)] * (fa.MAX_RETRIES + 1))
+    with pytest.raises(fa.AlpacaError, match='429'):
+        fa.fetch_raw_bars(s, 'X', pd.Timestamp('2024-01-01', tz='UTC'), pd.Timestamp('2024-01-02', tz='UTC'),
+                          headers=H, sleep=lambda _: None)
 
 
-def test_auth_error_does_not_leak_keys():
-    c, _ = make_client([FakeResp(403)])
-    with pytest.raises(fa.AlpacaHTTPError) as e:
-        c.fetch_bars("AAPL", pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2024-02-01", tz="UTC"))
-    assert "KEYID" not in str(e.value) and "SECRET" not in str(e.value)
+def test_sip_403_on_recent_data_retries_with_delayed_end():
+    now = pd.Timestamp('2025-08-12 15:00', tz='UTC')
+    s = FakeSession([Resp(403), page('X', [])])
+    fa.fetch_raw_bars(s, 'X', pd.Timestamp('2025-08-12', tz='UTC'), pd.Timestamp('2025-08-13', tz='UTC'),
+                      headers=H, sleep=lambda _: None, now=now)
+    assert s.calls[0]['end'] == '2025-08-13T00:00:00Z' and s.calls[1]['end'] == '2025-08-12T14:44:00Z'
 
 
-def test_session_filter_keeps_only_regular_hours_dst_aware():
-    summer = ["2024-07-01T08:00:00Z", "2024-07-01T13:00:00Z", "2024-07-01T19:00:00Z", "2024-07-01T20:00:00Z"]
-    weekend = ["2024-01-06T15:00:00Z"]  # 토요일
-    df = fa.bars_to_frame([bar(t) for t in DAY1_REG + DAY1_OFF + summer + weekend])
-    kept = fa.regular_session_only(df)["Date"].dt.strftime("%Y-%m-%d %H").tolist()
-    assert kept == [t.replace("T", " ")[:13] for t in DAY1_REG + summer[1:3]]  # 서머: 13~19Z, 겨울: 14~20Z
+def test_403_on_old_data_or_iex_is_raised():
+    now = pd.Timestamp('2025-08-12 15:00', tz='UTC')
+    old = (pd.Timestamp('2016-01-01', tz='UTC'), pd.Timestamp('2017-01-01', tz='UTC'))
+    with pytest.raises(fa.AlpacaAuthError):
+        fa.fetch_raw_bars(FakeSession([Resp(403)]), 'X', *old, headers=H, now=now)
+    with pytest.raises(fa.AlpacaAuthError):
+        fa.fetch_raw_bars(FakeSession([Resp(403)]), 'X', pd.Timestamp('2025-08-12', tz='UTC'),
+                          pd.Timestamp('2025-08-13', tz='UTC'), feed='iex', headers=H, now=now)
 
 
-def test_chunks_split_on_year_and_month_boundaries():
-    s, e = pd.Timestamp("2016-06-15", tz="UTC"), pd.Timestamp("2018-02-10", tz="UTC")
-    yr = list(fa.chunks(s, e, "year"))
-    assert [(a.year, b.year, b.month) for a, b in yr] == [(2016, 2017, 1), (2017, 2018, 1), (2018, 2018, 2)]
-    assert yr[0][0] == s and yr[-1][1] == e
-    assert all(a < b for a, b in fa.chunks(s, e, "month")) and len(list(fa.chunks(s, e, "month"))) == 21
+def test_year_chunking():
+    ch = fa.year_chunks(pd.Timestamp('2016-06-01', tz='UTC'), pd.Timestamp('2018-02-01', tz='UTC'))
+    assert [(a.year, b.year, b.month) for a, b in ch] == [(2016, 2017, 1), (2017, 2018, 1), (2018, 2018, 2)]
 
 
-def test_missing_keys_clear_error_no_leak(monkeypatch, capsys):
-    monkeypatch.delenv("ALPACA_API_KEY", raising=False)
-    monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
-    monkeypatch.setitem(sys.modules, "dotenv", None)  # 로컬 .env 가 있어도 로드되지 않게
-    with pytest.raises(fa.AlpacaConfigError) as e:
-        fa.load_credentials({"ALPACA_SECRET_KEY": "  "})
-    assert "ALPACA_API_KEY" in str(e.value) and "ALPACA_SECRET_KEY" in str(e.value)
-    assert fa.main(["--symbols", "AAPL", "--start", "2024-01-01", "--end", "2024-01-31"]) == 2
-    assert "ALPACA_API_KEY" in capsys.readouterr().err
+# --------------------------------------------------------------------------- end to end
+
+def bars_handler(days):
+    """Fake API: returns the hand-built 30m bars of ``days`` falling in the request's [start, end)."""
+    allbars = [b for d in days for b in day_30m(d)]
+
+    def handler(params):
+        a, b = pd.Timestamp(params['start']), pd.Timestamp(params['end'])
+        sel = [x for x in allbars if a <= pd.Timestamp(x['t']) < b]
+        return page(params['symbols'], sel)
+    return handler
 
 
-def test_present_keys_never_printed(tmp_path, capsys):
-    c, _ = make_client([FakeResp(payload={"bars": {"AAPL": [bar(t) for t in DAY1_REG]}})])
-    fa.main(["--symbols", "aapl", "--start", "2024-01-01", "--end", "2024-01-31", "--out", str(tmp_path)], client=c)
-    out = capsys.readouterr()
-    assert "KEYID" not in out.out + out.err and "SECRET-VALUE" not in out.out + out.err
+def run(tmp_path, days, argv_extra=(), monkeypatch=None, end='2025-08-13'):
+    s = FakeSession(handler=bars_handler(days))
+    paths = fa.main(['--symbols', 'aapl', '--start', '2025-08-01', '--end', end, '--out', str(tmp_path),
+                     '--env-file', '', *argv_extra], session=s, now=pd.Timestamp('2025-11-01', tz='UTC'))
+    return s, paths
 
 
-def test_end_to_end_csv_loads_through_existing_loader(tmp_path):
-    bars = [bar(t, 100 + i) for i, t in enumerate(DAY1_REG + DAY1_OFF)]
-    c, _ = make_client([FakeResp(payload={"bars": {"AAPL": bars}})])
-    path, added = fa.fetch_symbol(c, "AAPL", "2024-01-01", "2024-01-31", str(tmp_path))
-    assert os.path.basename(path) == "AAPL_1h_alpaca_2024-01-01_2024-01-31.csv" and added == 7
-    header = open(path, encoding="utf-8").readline().strip()
-    assert header == "Date,open,high,low,close,volume"
-    assert open(path, encoding="utf-8").readlines()[1].startswith("2024-01-02 14:00:00,")  # 기존 CSV 와 같은 naive UTC 문자열
-    df = read_price_csv(path, ModelConfig())
-    assert len(df) == 7 and df["Date"].is_monotonic_increasing and df["Date"].dt.tz is None
-    assert {"close", "volume"} <= set(df.columns) and df["close"].iloc[0] == 100.5
+@pytest.fixture
+def keys(monkeypatch):
+    monkeypatch.setenv('ALPACA_API_KEY', 'k')
+    monkeypatch.setenv('ALPACA_SECRET_KEY', 's')
 
 
-def test_all_hours_option_keeps_off_session(tmp_path):
-    c, _ = make_client([FakeResp(payload={"bars": {"AAPL": [bar(t) for t in DAY1_REG + DAY1_OFF]}})])
-    _, added = fa.fetch_symbol(c, "AAPL", "2024-01-01", "2024-01-31", str(tmp_path), session_only=False)
-    assert added == 9
+def test_cli_defaults_sip_30min_adjust_all_and_loads(tmp_path, keys):
+    s, paths = run(tmp_path, ['2025-08-11', '2025-08-12'])
+    assert {c['feed'] for c in s.calls} == {'sip'}
+    assert {c['timeframe'] for c in s.calls} == {'30Min'} and {c['adjustment'] for c in s.calls} == {'all'}
+    assert os.path.basename(paths[0]) == 'AAPL_1h_alpaca_2025-08-01_2025-08-13.csv'
+    df = load_with_repo_loader(paths[0])
+    assert len(df) == 14 and str(df['Date'].iloc[0]).startswith('2025-08-11 13:00:00')
+    assert list(pd.read_csv(paths[0]).columns[:6]) == ['Date', 'open', 'high', 'low', 'close', 'volume']
 
 
-def test_incremental_resume_only_fetches_after_last_and_dedupes(tmp_path):
-    c1, _ = make_client([FakeResp(payload={"bars": {"AAPL": [bar(t) for t in DAY1_REG]}})])
-    p1, _ = fa.fetch_symbol(c1, "AAPL", "2024-01-01", "2024-01-03", str(tmp_path))
-    day2 = [f"2024-01-03T{h:02d}:00:00Z" for h in range(14, 21)]
-    # 서버가 마지막 봉을 중복해서 돌려줘도 dedupe 되어야 한다
-    c2, s2 = make_client([FakeResp(payload={"bars": {"AAPL": [bar(DAY1_REG[-1])] + [bar(t) for t in day2]}})])
-    p2, added = fa.fetch_symbol(c2, "AAPL", "2024-01-01", "2024-01-04", str(tmp_path))
-    assert s2.calls[0]["start"] == "2024-01-02T20:00:01Z"  # 마지막 타임스탬프 직후부터
-    assert added == 7 and len(pd.read_csv(p2)) == 14 and pd.read_csv(p2)["Date"].is_unique
-    assert not os.path.exists(p1) and os.path.basename(p2).endswith("_2024-01-04.csv")
+def test_feed_iex_option(tmp_path, keys):
+    s, _ = run(tmp_path, ['2025-08-11'], ['--feed', 'iex'])
+    assert {c['feed'] for c in s.calls} == {'iex'}
 
 
-def test_no_resume_refetches_everything(tmp_path):
-    c1, _ = make_client([FakeResp(payload={"bars": {"AAPL": [bar(t) for t in DAY1_REG]}})])
-    fa.fetch_symbol(c1, "AAPL", "2024-01-01", "2024-01-31", str(tmp_path))
-    c2, s2 = make_client([FakeResp(payload={"bars": {"AAPL": [bar(t) for t in DAY1_REG[:3]]}})])
-    p, _ = fa.fetch_symbol(c2, "AAPL", "2024-01-01", "2024-01-31", str(tmp_path), resume=False)
-    assert s2.calls[0]["start"] == "2024-01-01T00:00:00Z" and len(pd.read_csv(p)) == 3
+def test_clock_timeframe_cli_uses_1hour_and_separate_file(tmp_path, keys):
+    s = FakeSession(handler=lambda p: page('AAPL', [et_bar('2025-08-11', f'{h:02d}:00', 1, 1, 1, 1, 1)
+                                                    for h in range(4, 20)]))
+    paths = fa.main(['--symbols', 'AAPL', '--start', '2025-08-11', '--end', '2025-08-11', '--out', str(tmp_path),
+                     '--env-file', '', '--timeframe', '1Hour'], session=s)
+    assert s.calls[0]['timeframe'] == '1Hour' and '_1hclock_alpaca_' in paths[0]
+    assert len(pd.read_csv(paths[0])) == 7
+
+
+def test_incremental_resume_drops_and_refetches_last_day(tmp_path, keys):
+    # Stored file: full 08-11 + partial 08-12 (3 bars, fetched mid-session) with a wrong close.
+    full = fa.resample_session_hourly(fa.bars_to_frame(day_30m('2025-08-11') + day_30m('2025-08-12')))
+    stored = full.iloc[:10].copy()
+    stored.iloc[0, stored.columns.get_loc('close')] = 555.0  # marker: day 1 must be kept, not refetched
+    stored.iloc[-1, stored.columns.get_loc('close')] = 999.0  # partial last day: must be replaced
+    old = tmp_path / 'AAPL_1h_alpaca_2025-08-01_2025-08-12.csv'
+    fa.write_csv(stored, str(old))
+
+    s, paths = run(tmp_path, ['2025-08-11', '2025-08-12'])
+    assert s.calls[0]['start'] == '2025-08-12T04:00:00Z'  # 00:00 ET of the last stored day
+    out = fa.read_existing(paths[0])
+    assert len(out) == 14 and out['close'].iloc[0] == 555.0 and 999.0 not in out['close'].values
+    assert out['close'].tolist()[7:] == full['close'].tolist()[7:]
+    assert not old.exists()  # superseded file of the same symbol/start removed
+
+
+def test_refresh_ignores_existing(tmp_path, keys):
+    run(tmp_path, ['2025-08-11'])
+    s, _ = run(tmp_path, ['2025-08-11'], ['--refresh'])
+    assert s.calls[0]['start'] == '2025-08-01T00:00:00Z'
+
+
+def test_no_bars_is_an_error(tmp_path, keys):
+    with pytest.raises(fa.AlpacaError, match='No bars'):
+        run(tmp_path, [])
+
+
+def test_include_extended_rejected_for_session_bars(tmp_path, keys):
+    with pytest.raises(SystemExit):
+        run(tmp_path, ['2025-08-11'], ['--include-extended'])
+
+
+def test_end_today_label_and_range():
+    start, end, label = fa.parse_range('2025-08-01', 'today', now=pd.Timestamp('2025-08-12 15:00', tz='UTC'))
+    assert label == '2025-08-12' and end == pd.Timestamp('2025-08-13', tz='UTC')
+    with pytest.raises(fa.AlpacaError):
+        fa.parse_range('2025-08-02', '2025-08-01')
+
+
+# --------------------------------------------------------------------------- credentials
+
+def test_missing_keys_clear_error(monkeypatch, tmp_path):
+    monkeypatch.delenv('ALPACA_API_KEY', raising=False)
+    monkeypatch.delenv('ALPACA_SECRET_KEY', raising=False)
+    with pytest.raises(fa.AlpacaError, match='ALPACA_API_KEY, ALPACA_SECRET_KEY'):
+        fa.main(['--symbols', 'X', '--env-file', str(tmp_path / 'none.env')], session=FakeSession())
+
+
+def test_secret_not_in_errors_or_output(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv('ALPACA_API_KEY', 'KEY-SHOULD-NOT-LEAK')
+    monkeypatch.setenv('ALPACA_SECRET_KEY', 'SECRET-SHOULD-NOT-LEAK')
+    with pytest.raises(fa.AlpacaError) as ei:
+        fa.main(['--symbols', 'X', '--start', '2016-01-01', '--end', '2016-01-05', '--out', str(tmp_path),
+                 '--env-file', ''], session=FakeSession([Resp(401)]))
+    text = str(ei.value) + capsys.readouterr().out
+    assert 'SHOULD-NOT-LEAK' not in text and '401' in text
+
+
+def test_dotenv_loaded_without_overriding(monkeypatch, tmp_path):
+    env = tmp_path / 'my.env'
+    env.write_text('# c\nALPACA_API_KEY="from_file"\nexport ALPACA_SECRET_KEY=sec\n', encoding='utf-8')
+    monkeypatch.setenv('ALPACA_API_KEY', 'from_env')
+    monkeypatch.delenv('ALPACA_SECRET_KEY', raising=False)
+    fa.load_dotenv(str(env))
+    assert os.environ['ALPACA_API_KEY'] == 'from_env' and os.environ['ALPACA_SECRET_KEY'] == 'sec'
+    monkeypatch.delenv('ALPACA_SECRET_KEY')

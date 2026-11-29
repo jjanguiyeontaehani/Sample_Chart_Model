@@ -147,23 +147,25 @@ CSV 재생성: 저장소 루트에서 notebook을 열고 cell 1 값을 정한 �
 
 ## Alpaca 시간봉 수집 (`data/fetch_alpaca.py`)
 
-yfinance 1h는 최근 730일만 주므로 2016년~현재 시간봉은 Alpaca Market Data로 받는다. `requests`로 REST(`/v2/stocks/bars`)를 직접 호출한다(alpaca-py보다 가볍고 429/페이지네이션을 직접 제어). 이 저장소에서는 **아직 실데이터를 받아 보지 않았고**, 테스트는 모두 mock이다.
+yfinance 1h는 최근 730일만 주므로 2016년~현재 시간봉은 Alpaca Market Data로 받는다. `requests`로 REST(`/v2/stocks/bars`)를 직접 호출한다(alpaca-py보다 가볍고 429/페이지네이션을 직접 제어). 모듈 코드는 ChartModel_With_Server 저장소와 같고, 기본 출력 폴더와 지표 열 저장 여부만 다르다. 테스트는 모두 HTTP mock이다.
 
 ```sh
 uv pip install --python .venv/Scripts/python.exe -r pyproject.toml --extra alpaca
-python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ --start 2016-01-01 --end today --out data
+python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ QQQ --start 2016-01-01 --end today --out data/alpaca
 ```
 
-**키 발급**: alpaca.markets에 가입 → Paper Trading 계정 → API Keys 생성(무료, 입금 불필요). `.env.example`을 `.env`로 복사해 `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`를 채운다(`.env`는 git 제외). 환경변수로 직접 넣어도 된다. 키는 출력/로그에 찍지 않는다.
+**키 발급**: alpaca.markets에 가입 → Paper Trading 계정 → API Keys 생성(무료, 입금 불필요). `.env.example`을 `.env`로 복사해 `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`를 채운다(`.env`는 git 제외, 다른 위치는 `--env-file PATH`). 환경변수가 `.env`보다 우선한다. 키는 출력/로그에 찍지 않는다.
 
-- 출력: `data/{SYMBOL}_1h_alpaca_{start}_{end}.csv`, 열 `Date,open,high,low,close,volume`(로더가 지표/라벨을 다시 계산하므로 원시 OHLCV면 충분). `Date`는 기존 CSV와 같은 **UTC 봉 시작 시각, tz 없는 문자열**이다. 파일명의 `alpaca` 태그로 yfinance 파일과 섞이지 않는다.
-- 옵션: `--adjustment all|split|dividend|raw`(기본 `all` = 분할+배당 보정, yfinance `auto_adjust`와 같은 기준), `--feed iex|sip`(기본 iex=무료, sip=유료), `--all-hours`(정규장 필터 해제; 기본은 뉴욕 평일 09~15시 시작 봉만), `--chunk year|month`, `--no-resume`.
-- 이어받기: 같은 symbol/start의 기존 alpaca 파일이 있으면 마지막 타임스탬프 이후만 받아 합치고(중복 제거) 파일명의 end를 갱신한다. 429/5xx는 지수 백오프(`Retry-After` 존중)로 재시도한다. 구간은 연 단위로 나눠 받고 페이지네이션(`next_page_token`)을 따른다.
+- 봉 정의: 기본 `--timeframe 1h`는 30분봉을 받아 **09:30 ET 기준 정규장 1시간봉**으로 다시 묶는다(09:30-10:30 … 14:30-15:30, 15:30-16:00 반봉 → 하루 7봉; 13:00 조기 폐장일은 4봉, 마지막은 12:30-13:00). open=첫 값, high=최대, low=최소, close=마지막, volume=합. yfinance 1h 봉과 같은 구간이다. `--timeframe 1Hour`는 Alpaca 원본 정시 정렬 봉(09:00 봉 = 09:30-10:00 내용)이고 파일 태그가 `1hclock`이라 섞이지 않는다.
+- 라벨: `Date`는 봉 시작 시각을 UTC로 바꿔 **시 단위로 내린** tz 없는 문자열이다(09:30 ET 봉 → 13:00 UTC(서머타임)/14:00 UTC). 기존 yfinance CSV와 같은 규칙이라 로더가 두 출처를 똑같이 다룬다.
+- 출력: `{out}/{SYMBOL}_1h_alpaca_{start}_{end}.csv`(`--end`는 포함 날짜, `today` 가능), 열 `Date,open,high,low,close,volume`(로더가 지표/라벨을 다시 계산하므로 원시 OHLCV면 충분). `data/alpaca/`는 git 무시 대상이다.
+- 옵션: `--feed sip|iex`(기본 `sip` = 전체 체결 통합 테이프. 무료 플랜도 15분 이전 SIP 과거 데이터 허용. `iex`는 2016년 데이터가 없고 거래량이 작다), `--adjustment all|split|dividend|raw`(기본 `all` = 분할+배당 보정), `--all-hours`(=`--include-extended`, `1Hour`에서만 프리/애프터 유지), `--no-resume`(=`--refresh`).
+- 동작: 연 단위로 나눠 `next_page_token`으로 페이지를 이어 받고, 429/5xx는 지수 백오프(`Retry-After` 존중, 최대 6회). SIP 요청이 최근 15분 때문에 HTTP 403이면 끝 시각을 지금-16분으로 줄여 한 번 다시 요청한다. 이어받기: 같은 symbol/start 파일이 있으면 그 파일의 **마지막 거래일 전체를 버리고** 그날 00:00 ET부터 다시 받아 합친 뒤 파일명의 end를 갱신하고 이전 파일은 지운다(장중에 받아 덜 찬 날을 바로잡음).
 
 주의
-- **보정 기준이 시점마다 달라진다**: `adjustment=all`은 받은 시점 기준 보정이다. 이어받기로 붙인 새 구간은 그 이후에 생긴 분할/배당이 반영되지 않은 기준이라 과거 구간과 어긋날 수 있다. TQQQ처럼 분할이 잦은 종목(2017·2018·2022·2025 등)은 분할이 생긴 뒤 `--no-resume`으로 전체를 다시 받는다.
-- **봉 경계가 yfinance와 30분 다르다**: yfinance는 09:30 시작 봉(floor 후 시 라벨), Alpaca는 시계 정렬 봉(09:00 봉 = 09:30~10:00 개장분, 15:00 봉 = 15:00~16:00)이다. 시 라벨(UTC 13~20시)은 같지만 봉 내용이 같지 않으므로 두 출처를 한 모델 학습에 섞지 않는다.
-- IEX feed는 IEX 거래소 체결만 집계해 거래량이 SIP(전체 시장)보다 작고 일부 봉이 비어 있을 수 있다. 조기 폐장일은 봉 수가 적다. 최근 15분은 무료 SIP에서 막히므로 `--end today`는 지금-16분까지만 받는다.
+- **보정 기준이 시점마다 달라진다**: `adjustment=all`은 받은 시점 기준 보정이다. 이어받기 이후 새 분할/배당이 생기면 과거 구간과 기준이 어긋나므로 **분할·배당 뒤에는 `--no-resume`으로 전체를 다시 받는다**(TQQQ처럼 분할이 잦은 종목 특히).
+- yfinance 1h CSV는 배당 보정이 없고 받은 시점의 분할 기준이라, `all` 파일과는 배당 몫(AAPL 약 0.44%)이나 이후 분할 배수(TQQQ 2025-11 2:1 → 2배)만큼 가격이 다르다. `--adjustment split`으로 같은 기간을 받아 비교하면 봉 내용이 거의 같다(close 차이 중앙값 0%).
+- 조기 폐장일의 12:30-13:00 반봉은 Alpaca 파일에만 있다(기존 yfinance CSV에는 빠져 있음). 조기 폐장 규칙(7/3·12/24 월~목, 추수감사절 다음 날)은 모듈 안에 있고, 그 밖의 임시 단축 거래는 반영하지 않는다.
 
 ## 알려진 제약 / 아직 검증하지 않은 것
 
