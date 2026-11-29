@@ -192,6 +192,8 @@ def read_price_csv(path: str, config: Any) -> pd.DataFrame:
     with open(path, "r", encoding="utf-8") as f:
         header = next(csv.reader(f))
     optional = [c for c in ("labels", "tb_return") if c in header]
+    if "open" in header and "open" not in needed:  # raw open for the t+1-open backtest (not a feature)
+        optional.append("open")
     missing = [c for c in ["Date"] + needed if c not in header]
     if missing:
         raise ValueError(f"{path}: missing columns {missing} required by feature_cols")
@@ -216,6 +218,8 @@ class SeriesData:
     # (N, 3) float32 [session bar index, day of week, log1p(gap hours)] from calendar_features;
     # None -> derived from ``timestamps`` (the first row then has gap 0).
     calendar: np.ndarray = None
+    # (N,) raw open (backtest execution at the next bar's open; never a feature). None when the CSV has none.
+    open: np.ndarray = None
 
     def __post_init__(self):
         if self.calendar is None:
@@ -235,6 +239,7 @@ class SeriesData:
             tb_log_return=self.tb_log_return[slc],
             warmup_dropped=self.warmup_dropped + start,
             calendar=self.calendar[slc],
+            open=None if self.open is None else self.open[slc],
         )
 
 
@@ -319,6 +324,7 @@ def prepare_series(df: pd.DataFrame, config: Any, symbol: str = "symbol") -> Ser
         tb_log_return=tb_log[warmup:],
         warmup_dropped=warmup,
         calendar=calendar[warmup:],
+        open=df["open"].to_numpy(dtype=np.float64)[warmup:] if "open" in df else None,
     )
 
 

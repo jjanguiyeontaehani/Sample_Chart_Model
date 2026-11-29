@@ -1,22 +1,25 @@
 import contextlib
 import dataclasses
 import json
+import logging
 import math
 import os
 import time
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 import torch.optim as optim
 from torch.optim.lr_scheduler import LambdaLR, ReduceLROnPlateau
 from torch.utils.data import ConcatDataset, Dataset
 from torch.utils.tensorboard import SummaryWriter
 
-from model import TransformerModel, precompute_freqs_cis, ModelConfig, FocalLoss, load_config, model_context_kwargs
-from evaluate import (
+from model import TransformerModel, precompute_freqs_cis, ModelConfig, load_config, model_context_kwargs
+from evaluate import (  # noqa: F401  (resolve_preprocessor / build_signal_loss re-exported for callers)
     append_metrics_log,
     build_run_log_record,
+    build_signal_loss,
+    last_position_losses,
+    resolve_preprocessor,
     compute_chronological_splits,
     evaluate_model,
     get_git_commit,
@@ -38,6 +41,8 @@ from preprocessing import (
     symbol_index,
     valid_sample_mask,
 )
+
+log = logging.getLogger(__name__)
 
 TASKS = ("total", "price", "signal", "change")
 
@@ -90,6 +95,11 @@ class PreprocessedMultiScaleStockDataset(Dataset):
         self.price_targets = preprocessor.normalize_price(log_ret).astype(np.float32)  # (S, K)
         self.signal_targets = series.labels[bars].astype(np.float32)  # (S,)
         self.change_targets = preprocessor.normalize_change(series.tb_log_return[bars]).astype(np.float32)
+        # bar t+1 close / open per sample (backtest only; bars + 1 is inside the slice since max offset >= 1).
+        # No raw open -> NaN, and the evaluation falls back to same-close execution.
+        self.next_close = series.close[bars + 1].astype(np.float64)
+        self.next_open = (series.open[bars + 1].astype(np.float64) if series.open is not None
+                          else np.full(len(bars), np.nan))
         # model context: symbol vocab id (0 = UNK) and per-row calendar features
         self.symbol_id = symbol_index(getattr(config, "symbol_vocab", None), self.symbol)
         self.calendar = np.asarray(series.calendar, dtype=np.float32)  # (N, 3)
@@ -161,6 +171,7 @@ class DeviceWindowLoader:
         self.patch_len = int(patch_len)
         subs = dataset.datasets if isinstance(dataset, ConcatDataset) else [dataset]
         feats, closes, cals, starts, sym = [], [], [], [], []
+        next_open, next_close = [], []
         prices, signals, changes = [], [], []
         dense_cols = {k: [] for k in ("price", "price_mask", "signal", "signal_mask", "change", "change_mask")}
         offset = 0
@@ -177,6 +188,8 @@ class DeviceWindowLoader:
                     dense_cols[k].append(d[k])
             else:
                 ends = ds.decision_bars
+                next_open.append(getattr(ds, "next_open", np.full(len(ends), np.nan)))
+                next_close.append(getattr(ds, "next_close", np.full(len(ends), np.nan)))
                 prices.append(ds.price_targets)
                 signals.append(ds.signal_targets)
                 changes.append(ds.change_targets)
@@ -195,6 +208,9 @@ class DeviceWindowLoader:
             self.price = torch.from_numpy(np.concatenate(prices).astype(np.float32)).to(dev)
             self.signal = torch.from_numpy(np.concatenate(signals).astype(np.float32)).to(dev)
             self.change = torch.from_numpy(np.concatenate(changes).astype(np.float32)).to(dev)
+            # float64 on the host: only gathered for evaluation batches (with_close)
+            self.next_open = np.concatenate(next_open) if next_open else np.zeros(0)
+            self.next_close = np.concatenate(next_close) if next_close else np.zeros(0)
         self.window_offsets = torch.arange(int(window), device=dev)
         # window positions (bar index) of the tokens: patch ends, last token = decision bar
         self.token_offsets = self.window_offsets[self.patch_len - 1::self.patch_len]
@@ -225,6 +241,10 @@ class DeviceWindowLoader:
                 batch['labels'] = {'price': self.price[idx], 'signal': self.signal[idx], 'change': self.change[idx]}
             if self.with_close:
                 batch['close_window'] = self.close[win]
+                if not self.dense:
+                    host_idx = np.arange(lo, hi) if order is None else order[lo:hi].cpu().numpy()
+                    batch['next_open'] = torch.from_numpy(self.next_open[host_idx])
+                    batch['next_close'] = torch.from_numpy(self.next_close[host_idx])
             yield batch
 
 
@@ -233,16 +253,8 @@ def _clip_most_volatile(series: SeriesData, period: int) -> SeriesData:
     if period <= 0 or len(series) <= period + 1:
         return series
     start = most_volatile_window_start(series.close, period)
-    print(f"  clipping to most volatile {period} bars starting at local row {start}")
+    log.info(f"  clipping to most volatile {period} bars starting at local row {start}")
     return series.slice(slice(start, start + period + 1))
-
-
-def resolve_preprocessor(dataloader):
-    """Find the Preprocessor attached to a DataLoader's dataset (None if absent)."""
-    ds = getattr(dataloader, "dataset", None)
-    if isinstance(ds, ConcatDataset):
-        ds = ds.datasets[0] if ds.datasets else None
-    return getattr(ds, "preprocessor", None)
 
 
 def walk_forward_length(n_bars, fold, n_folds, split_ratios):
@@ -273,7 +285,7 @@ def load_multiscale_stock_data(hourly_paths, daily_paths=None, config=None, prep
     if config is None:
         config = ModelConfig()
     if daily_paths is not None and any(p is not None for p in daily_paths):
-        print("WARNING: daily_paths are ignored (the model only consumes hourly windows).")
+        log.warning("daily_paths are ignored (the model only consumes hourly windows).")
 
     def load_series(path, sym_name):
         return prepare_series(read_price_csv(path, config), config, symbol=sym_name)
@@ -290,7 +302,7 @@ def load_multiscale_stock_data(hourly_paths, daily_paths=None, config=None, prep
     if split_mode == 'chronological':
         for sym_idx, h_path in enumerate(hourly_paths):
             sym_name = os.path.splitext(os.path.basename(h_path))[0] if h_path is not None else f"symbol_{sym_idx}"
-            print(f"Preprocessing {sym_name} (chronological split)...")
+            log.info(f"Preprocessing {sym_name} (chronological split)...")
             series = load_series(h_path, sym_name)
             if fold is not None and n_folds > 1:
                 n_keep = walk_forward_length(len(series), fold, n_folds, config.split_ratios)
@@ -318,7 +330,7 @@ def load_multiscale_stock_data(hourly_paths, daily_paths=None, config=None, prep
             )
         for name, h_path in zip(names, hourly_paths):
             sym_name = os.path.splitext(os.path.basename(h_path))[0] if h_path is not None else name
-            print(f"Preprocessing {name} data (cross-symbol generalization mode: {sym_name})...")
+            log.info(f"Preprocessing {name} data (cross-symbol generalization mode: {sym_name})...")
             part = load_series(h_path, sym_name)
             if name != 'train':
                 part = _clip_most_volatile(part, config.val_clip_range)
@@ -423,14 +435,6 @@ def autocast_context(config):
     return torch.autocast(device_type=device_type, dtype=torch.bfloat16)
 
 
-def build_signal_loss(config, preprocessor):
-    # class weights were fit on the train split only (Preprocessor.fit)
-    return FocalLoss(
-        alpha=torch.tensor(preprocessor.signal_class_weights, dtype=torch.float32, device=config.device),
-        gamma=getattr(config, 'focal_gamma', 0.0),
-    )
-
-
 def dense_position_weights(n_tokens, config, device):
     """(T',) loss weight per token: 0 before ``min_context`` (bar index of the token end),
     uniform or linear (~ bar index + 1) after; the last token always counts."""
@@ -480,13 +484,8 @@ def compute_losses(model, batch, freqs_cis, config, signal_loss_fn):
     y_change = labels['change'].to(dev, dtype=torch.float32, non_blocking=True).reshape(-1)
     with autocast_context(config):
         out_prices, out_signal, out_change = model([x], freqs_cis=freqs_cis, **ctx)
-    # All regression targets are normalized log returns (train-split std per offset),
-    # so MSE weighs every horizon and the change head on a comparable scale.
-    price_loss = F.mse_loss(out_prices.float().reshape(-1), y_price.reshape(-1))
-    signal_loss = signal_loss_fn(out_signal.float(), (y_signal + 1).long())
-    change_loss = F.mse_loss(out_change.float().reshape(-1), y_change)
-    total = w[0] * price_loss + w[1] * signal_loss + w[2] * change_loss
-    return torch.stack([total, price_loss, signal_loss, change_loss]), int(y_price.shape[0])
+    losses = last_position_losses(out_prices, out_signal, out_change, y_price, y_signal, y_change, w, signal_loss_fn)
+    return losses, int(y_price.shape[0])
 
 
 def evaluate_objective(model, dataloader, freqs_cis, config, signal_loss_fn):
@@ -580,7 +579,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             best_val, best_epoch = val_obj, epochs_run
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
-        print(
+        log.info(
             f"Epoch {epochs_run}/{config.epoch} ({time.time() - epoch_start:.2f}s) lr={history['lr'][-1]:.2e} "
             + "train " + " ".join(f"{k}={v:.4f}" for k, v in train_losses.items())
             + " | val " + " ".join(f"{k}={v:.4f}" for k, v in val_losses.items())
@@ -594,13 +593,13 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
 
         if patience > 0 and epochs_run - best_epoch >= patience:
             stopped_early = True
-            print(f"Early stopping at epoch {epochs_run}: best val objective {best_val:.6f} at epoch {best_epoch}")
+            log.info(f"Early stopping at epoch {epochs_run}: best val objective {best_val:.6f} at epoch {best_epoch}")
             break
 
     if best_state is not None:
         model.load_state_dict(best_state)
     elapsed = time.time() - start_time
-    print(f"Training completed in {elapsed:.2f} seconds; using best epoch {best_epoch} (val objective {best_val:.6f})")
+    log.info(f"Training completed in {elapsed:.2f} seconds; using best epoch {best_epoch} (val objective {best_val:.6f})")
 
     # drift baseline: mean close[t+k]/close[t] over train samples (computed at fit time)
     train_mean_returns = (
@@ -617,10 +616,13 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
     if threshold_mode != "none":
         val_argmax = evaluate_model(model, validation_dataloader, split_name="val", print_report=False,
                                     signal_thresholds=None, **eval_kw)
-        selection = select_signal_thresholds(val_argmax, mode=threshold_mode,
-                                             transaction_cost=float(config.transaction_cost))
+        selection = select_signal_thresholds(
+            val_argmax, mode=threshold_mode, transaction_cost=float(config.transaction_cost),
+            n_blocks=int(getattr(config, "signal_threshold_blocks", 1)),
+            execution=val_argmax["backtest"]["execution"], hold=getattr(config, "backtest_hold", "signal"),
+            horizon=getattr(config, "barrier_horizon", None))
         config.signal_thresholds = selection["thresholds"]
-        print(f"Signal thresholds [sell, buy] chosen on val ({threshold_mode}): {selection['thresholds']} "
+        log.info(f"Signal thresholds [sell, buy] chosen on val ({threshold_mode}): {selection['thresholds']} "
               f"(score {selection['score']:.4f} vs argmax {selection['argmax_score']:.4f})")
     val_eval = evaluate_model(model, validation_dataloader, split_name="val", print_report=True, **eval_kw)
     test_eval = evaluate_model(model, test_dataloader, split_name="test", print_report=True, **eval_kw)
@@ -674,32 +676,9 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         save_checkpoint(model, config, ckpt_path, preprocessor=preprocessor,
                         extra={"train_loss_history": train_hist, "val_loss_history": val_hist,
                                "best_epoch": best_epoch, "epochs_run": epochs_run})
-        print(f"Best checkpoint (epoch {best_epoch}) saved to {ckpt_path}")
+        log.info(f"Best checkpoint (epoch {best_epoch}) saved to {ckpt_path}")
 
     return model, train_hist, val_hist, history, elapsed, info
-
-
-def validate_model(model, dataloader, freqs_cis, config, split_name="val", train_mean_returns=None, return_details=False,
-                   preprocessor=None, print_report=False):
-    """Legacy wrapper around ``evaluate_model`` (full metrics; not used per epoch)."""
-    result = evaluate_model(
-        model=model,
-        dataloader=dataloader,
-        config=config,
-        freqs_cis=freqs_cis,
-        split_name=split_name,
-        train_mean_returns=train_mean_returns,
-        print_report=print_report,
-        preprocessor=preprocessor,
-    )
-    if return_details:
-        return result
-
-    legacy = result["_legacy_arrays"]
-    accuracies = legacy["accuracies_pct"]
-    return (result["loss"]["total"], float(accuracies.mean()), legacy["ud_accuracies_pct"], accuracies,
-            legacy["error_ratios_pct"], legacy["error_trends_pct"], result["backtest"]["strategy_return"],
-            result["classification"]["all_classes"]["macro_f1"])
 
 
 def set_seed(seed):
@@ -780,7 +759,7 @@ def run_experiments(config, data_paths, log_dir=None, performance_file=None, pre
             if seed:
                 set_seed(seed)
             tag = f"seed {seed}" + (f", fold {fold + 1}/{n_folds}" if fold is not None else "")
-            print(f"=== Run: {tag} ===")
+            log.info(f"=== Run: {tag} ===")
             model = TransformerModel(cfg).to(cfg.device)
             writer = None
             if log_dir:
@@ -806,9 +785,9 @@ def run_experiments(config, data_paths, log_dir=None, performance_file=None, pre
     if multi:
         for split in ("val", "test"):
             aggregates[split] = aggregate_run_metrics([r["info"][f"{split}_eval"] for r in runs])
-            print(f"=== {split} mean +- std over {len(runs)} runs ===")
+            log.info(f"=== {split} mean +- std over {len(runs)} runs ===")
             for name, m in aggregates[split].items():
-                print(f"  {name}: {m['mean']:.6f} +- {m['std']:.6f}")
+                log.info(f"  {name}: {m['mean']:.6f} +- {m['std']:.6f}")
         log_path = getattr(config, "metrics_log_path", None)
         if log_path:
             import datetime
@@ -866,6 +845,7 @@ def config_from_args(args):
 
 def main(argv=None):
     args = parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     config = config_from_args(args)
     print(f"Config: {config}")
     if config.checkpoint_path is None:

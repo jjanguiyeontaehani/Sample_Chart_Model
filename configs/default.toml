@@ -54,8 +54,11 @@ focal_gamma = 0.0                    # >0 이면 focal loss. 가중치와 같이
 # signal_loss_weights = [1.0, 1.0, 1.0]  # [sell, hold, buy] 직접 지정, 주면 class_weight_mode 보다 우선
 
 # ---- 신호 → 포지션 ----
-signal_threshold_mode = "val_f1"   # "val_f1"(val macro F1 최대) | "val_return"(val backtest 순수익 최대) | "none"
+signal_threshold_mode = "val_f1"   # "val_f1"(val macro F1 최대) | "val_return"(val 종가체결 backtest 순수익 최대) | "val_sharpe"(val backtest Sharpe 최대) | "none"
 # signal_thresholds = [0.5, 0.5]   # [sell, buy] 확률 임계값. 학습이 val에서 골라 checkpoint config에 저장. 없으면 argmax
+signal_threshold_blocks = 1        # >1 이면 val을 시간순 N 블록으로 나눠 블록별 최적 임계값의 중앙값을 쓴다
+backtest_execution = "next_open"   # "next_open": t 종가에 결정, t+1 시가 체결(기본) | "same_close": 신호 봉 종가 체결(이전 방식, 낙관적)
+backtest_hold = "signal"           # "signal": buy 진입/sell 청산/hold 유지 | "barrier": buy 후 barrier_horizon 봉 보유 뒤 청산(라벨 의미와 일치)
 
 # ---- feature / 전처리 ----
 feature_cols = [           # 쓸 수 있는 이름: preprocessing.AVAILABLE_FEATURES

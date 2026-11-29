@@ -73,7 +73,8 @@ class ModelConfig:
     signal_loss_weights: list = None  # explicit [sell, hold, buy] weights
     focal_gamma: float = 0.0  # >0 turns the CE into a focal loss
     # Signal -> position. "val_f1": pick [sell, buy] probability thresholds on the val split
-    # (macro F1); "val_return": maximize the val backtest net return; "none": keep
+    # (macro F1); "val_return": maximize the val backtest net return; "val_sharpe": maximize the val
+    # backtest Sharpe (config.backtest_execution / backtest_hold); "none": keep
     # signal_thresholds as given (None = argmax). train.py writes the chosen values here.
     signal_threshold_mode: str = "val_f1"
     signal_thresholds: list = None
@@ -94,6 +95,15 @@ class ModelConfig:
     barrier_horizon: int = 15  # triple-barrier label horizon (bars); also part of the purge gap
     embargo_bars: int = 0  # extra embargo bars on top of mandatory purge gap
     transaction_cost: float = 0.0005  # per-trade (one-way) transaction cost for backtest (0.05%)
+    # Signal backtest (evaluate.signal_backtest). "next_open": decide at the close of bar t, trade at the
+    # open of bar t+1 (realistic, default); "same_close": legacy, trade at the close of the signal bar.
+    # backtest_hold "signal": buy enters / sell exits / hold keeps; "barrier": a buy holds for
+    # barrier_horizon bars then exits (the triple-barrier label's vertical barrier), sells ignored.
+    backtest_execution: str = "next_open"
+    backtest_hold: str = "signal"
+    # Threshold selection robustness: split the val split into this many contiguous blocks, pick the
+    # best [sell, buy] per block and use the per-coordinate median (1 = one optimum on the whole val).
+    signal_threshold_blocks: int = 1
     metrics_log_path: str = "runs/metrics.jsonl"  # structured JSONL run log (None to disable)
     checkpoint_path: str = None  # if set, train_model saves a self-describing checkpoint here
     # Causal architecture (checkpoint format 3). Attention is always causal and the input
@@ -134,7 +144,9 @@ class ModelConfig:
             "barrier_mode": ("volatility", "fixed"),
             "lr_schedule": ("cosine", "plateau", "constant"),
             "class_weight_mode": ("sqrt_inv_freq", "inv_freq", "none"),
-            "signal_threshold_mode": ("val_f1", "val_return", "none"),
+            "signal_threshold_mode": ("val_f1", "val_return", "val_sharpe", "none"),
+            "backtest_execution": ("next_open", "same_close"),
+            "backtest_hold": ("signal", "barrier"),
             "amp": ("auto", "bf16", "off"),
             "dense_weighting": ("uniform", "linear"),
         }
@@ -145,6 +157,8 @@ class ModelConfig:
             self.signal_thresholds = [float(t) for t in self.signal_thresholds]
             if len(self.signal_thresholds) != 2:
                 raise ValueError("signal_thresholds must be [sell_threshold, buy_threshold]")
+        if int(self.signal_threshold_blocks) < 1:
+            raise ValueError("signal_threshold_blocks must be >= 1")
         if int(self.num_seeds) < 1 or int(self.walk_forward_folds) < 1:
             raise ValueError("num_seeds and walk_forward_folds must be >= 1")
         self.patch_len = int(self.patch_len)

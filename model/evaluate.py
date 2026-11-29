@@ -10,11 +10,12 @@ import argparse
 import dataclasses
 import datetime
 import json
+import logging
 import math
 import os
 import subprocess
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -31,6 +32,7 @@ from preprocessing import Preprocessor
 # (config.symbol_vocab / use_* flags). Format 2 (bidirectional attention, symmetric conv) is
 # rejected: same tensor shapes but different function, so its weights cannot be reused.
 CHECKPOINT_FORMAT_VERSION = 3
+log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +172,6 @@ def compute_chronological_splits(
 
         n_train = int(round(usable * r_train))
         n_val = int(round(usable * r_val))
-        n_test = usable - n_train - n_val
 
         train_slice = slice(0, n_train)
         val_start = n_train + purge_gap
@@ -648,28 +649,39 @@ def compute_backtest_metrics(
     }
 
 
-def compute_cumulative_return_with_position(
-    close: Sequence[float],
-    labels: Sequence[int],
-    horizon: Optional[int] = None,
-    slippage: float = 0.0,
-    commission: float = 0.0,
-    transaction_cost: float = 0.0005,
-) -> float:
-    """Backward-compatible helper returning strategy cumulative return."""
-    _ = horizon
-    return compute_backtest_metrics(
-        close=close,
-        signals=labels,
-        transaction_cost=transaction_cost,
-        slippage=slippage,
-        commission=commission,
-    )["strategy_return"]
-
-
 # ---------------------------------------------------------------------------
 # Reusable model evaluation
 # ---------------------------------------------------------------------------
+
+
+def resolve_preprocessor(dataloader: Any) -> Optional[Preprocessor]:
+    """The Preprocessor attached to a loader's dataset (first sub-dataset of a ConcatDataset); None if absent."""
+    ds = getattr(dataloader, "dataset", None)
+    if isinstance(ds, ConcatDataset):
+        ds = ds.datasets[0] if ds.datasets else None
+    return getattr(ds, "preprocessor", None)
+
+
+def build_signal_loss(config: ModelConfig, preprocessor: Preprocessor) -> FocalLoss:
+    """Signal-head loss: class weights fit on the train split only (``Preprocessor.fit``), ``config.focal_gamma``."""
+    return FocalLoss(
+        alpha=torch.tensor(preprocessor.signal_class_weights, dtype=torch.float32, device=config.device),
+        gamma=getattr(config, "focal_gamma", 0.0),
+    )
+
+
+def last_position_losses(out_prices, out_signal, out_change, y_price, y_signal, y_change, loss_weights,
+                         signal_loss_fn) -> torch.Tensor:
+    """``stack([total, price, signal, change])`` (fp32) for last-position targets; shared by
+    ``train.compute_losses`` (training objective) and ``evaluate_model`` (reported loss). All regression targets
+    are normalized log returns (train-split std per offset), so MSE weighs every horizon and the change head on
+    a comparable scale."""
+    price_loss = F.mse_loss(out_prices.float().reshape(-1), y_price.reshape(-1))
+    signal_loss = signal_loss_fn(out_signal.float(), (y_signal.reshape(-1) + 1).long())
+    change_loss = F.mse_loss(out_change.float().reshape(-1), y_change.reshape(-1))
+    w = loss_weights
+    total = w[0] * price_loss + w[1] * signal_loss + w[2] * change_loss
+    return torch.stack([total, price_loss, signal_loss, change_loss])
 
 
 def _extract_symbol_segments(dataloader: Any, total_samples: int) -> Optional[List[Tuple[str, int, int]]]:
@@ -756,7 +768,177 @@ def _backtest_over_segments(
     return compute_backtest_metrics(close=last_closes, signals=signals, transaction_cost=transaction_cost)
 
 
+# ---------------------------------------------------------------------------
+# Realistic signal backtest (t+1 open execution, risk metrics, barrier holding)
+# ---------------------------------------------------------------------------
+
+BARS_PER_YEAR = 252 * 7  # hourly bars (7 per NY session)
+BACKTEST_EXECUTIONS = ("next_open", "same_close")
+BACKTEST_HOLDS = ("signal", "barrier")
+
+
+def signal_positions(signals: Sequence[int], hold: str = "signal", horizon: Optional[int] = None) -> np.ndarray:
+    """Long-only exposure in {0, 1} decided at each signal bar (held over the *next* bar).
+
+    ``hold="signal"``: buy (+1) enters, sell (-1) exits, hold (0) keeps the position (same state machine as
+    ``compute_backtest_metrics``). ``hold="barrier"``: a buy holds for ``horizon`` bars and then exits (the
+    vertical barrier of the triple-barrier label the signal head is trained on); a new buy while long restarts
+    the clock; sells are ignored.
+    """
+    sig = np.asarray(signals, dtype=np.int64).reshape(-1)
+    pos = np.zeros(len(sig), dtype=np.float64)
+    if hold == "signal":
+        p = 0.0
+        for i, s in enumerate(sig):
+            if s == 1:
+                p = 1.0
+            elif s == -1:
+                p = 0.0
+            pos[i] = p
+    elif hold == "barrier":
+        if horizon is None or int(horizon) < 1:
+            raise ValueError("hold='barrier' needs horizon >= 1")
+        left = 0
+        for i, s in enumerate(sig):
+            if s == 1:
+                left = int(horizon)
+            pos[i] = 1.0 if left > 0 else 0.0
+            left = max(left - 1, 0)
+    else:
+        raise ValueError(f"hold must be one of {BACKTEST_HOLDS}, got {hold!r}")
+    return pos
+
+
+def position_bar_returns(close, next_open, next_close, pos, execution: str = "next_open",
+                         transaction_cost: float = 0.0005) -> np.ndarray:
+    """Net simple return of bar t+1 for exposure ``pos[t]`` decided at the close of bar t.
+
+    ``next_open``: the gap close[t] -> open[t+1] is earned with the previous exposure, the trade happens at
+    open[t+1] (cost ``transaction_cost`` per unit traded), then open[t+1] -> close[t+1] with the new exposure.
+    ``same_close`` (legacy, optimistic): trade at close[t]. Starts flat and closes the final position at the
+    end (exit cost on the last bar), like ``compute_backtest_metrics``.
+    """
+    close = np.asarray(close, np.float64)
+    nc = np.asarray(next_close, np.float64)
+    pos = np.asarray(pos, np.float64)
+    prev = np.r_[0.0, pos[:-1]]
+    trade = np.abs(pos - prev)
+    c = float(transaction_cost)
+    if execution == "same_close":
+        r = (1 - c * trade) * (1 + pos * (nc / close - 1)) - 1
+    elif execution == "next_open":
+        no = np.asarray(next_open, np.float64)
+        r = (1 + prev * (no / close - 1)) * (1 - c * trade) * (1 + pos * (nc / no - 1)) - 1
+    else:
+        raise ValueError(f"execution must be one of {BACKTEST_EXECUTIONS}, got {execution!r}")
+    if len(r):
+        r[-1] = (1 + r[-1]) * (1 - c * pos[-1]) - 1
+    return r
+
+
+def return_metrics(ret, pos=None, periods_per_year: int = BARS_PER_YEAR) -> Dict[str, float]:
+    """Total return, annualized Sharpe / Sortino (rf = 0), max drawdown and, with ``pos``, mean exposure and
+    annual one-way turnover (initial entry included) of a per-bar return series."""
+    ret = np.asarray(ret, np.float64)
+    n = len(ret)
+    if n == 0:
+        return {"total_return": 0.0, "sharpe": 0.0, "sortino": 0.0, "mdd": 0.0, "exposure": 0.0, "turnover": 0.0}
+    eq = np.cumprod(1 + ret)
+    peak = np.maximum.accumulate(np.r_[1.0, eq])[1:]
+    sd = float(np.std(ret, ddof=1)) if n > 1 else 0.0
+    down = float(np.sqrt(np.mean(np.minimum(ret, 0.0) ** 2)))
+    ann = math.sqrt(periods_per_year)
+    out = {
+        "total_return": float(eq[-1] - 1),
+        "sharpe": float(np.mean(ret) / sd * ann) if sd > 0 else 0.0,
+        "sortino": float(np.mean(ret) / down * ann) if down > 0 else 0.0,
+        "mdd": float(np.max(1 - eq / peak)),
+    }
+    if pos is not None:
+        pos = np.asarray(pos, np.float64)
+        out["exposure"] = float(np.mean(pos))
+        out["turnover"] = float(np.sum(np.abs(np.diff(np.r_[0.0, pos]))) / (n / periods_per_year))
+    return out
+
+
+def signal_backtest(close, next_open, next_close, signals, execution: str = "next_open", hold: str = "signal",
+                    horizon: Optional[int] = None, transaction_cost: float = 0.0005,
+                    periods_per_year: int = BARS_PER_YEAR) -> Dict[str, Any]:
+    """Long-only signal backtest on consecutive decision bars vs buy-and-hold under the same execution.
+
+    ``close[i]`` = close of decision bar t_i, ``next_open[i]`` / ``next_close[i]`` = open / close of bar t_i + 1
+    (decision bars must be consecutive bars of one symbol). Returns the legacy keys (``strategy_return``,
+    ``buy_and_hold_return``, ``excess_return_vs_buy_and_hold``, ``num_trades`` = entries) plus Sharpe, Sortino,
+    MDD, exposure, turnover for the strategy and B&H (``bh_*``); ``_returns`` = per-bar net returns.
+    """
+    pos = signal_positions(signals, hold, horizon)
+    ret = position_bar_returns(close, next_open, next_close, pos, execution, transaction_cost)
+    bh_pos = np.ones(len(pos))
+    bh = position_bar_returns(close, next_open, next_close, bh_pos, execution, transaction_cost)
+    m = return_metrics(ret, pos, periods_per_year)
+    b = return_metrics(bh, bh_pos, periods_per_year)
+    return {
+        "execution": execution,
+        "hold": hold,
+        "horizon": int(horizon) if hold == "barrier" else None,
+        "strategy_return": m["total_return"],
+        "buy_and_hold_return": b["total_return"],
+        "excess_return_vs_buy_and_hold": float(m["total_return"] - b["total_return"]),
+        "num_trades": int(np.sum(np.diff(np.r_[0.0, pos]) > 0)),
+        "sharpe": m["sharpe"], "sortino": m["sortino"], "mdd": m["mdd"],
+        "exposure": m["exposure"], "turnover": m["turnover"],
+        "bh_sharpe": b["sharpe"], "bh_sortino": b["sortino"], "bh_mdd": b["mdd"],
+        "transaction_cost": float(transaction_cost),
+        "n_bars": int(len(pos)),
+        "_returns": ret,
+    }
+
+
+SIGNAL_BT_MEAN_KEYS = ("strategy_return", "buy_and_hold_return", "excess_return_vs_buy_and_hold", "sharpe",
+                       "sortino", "mdd", "exposure", "turnover", "bh_sharpe", "bh_sortino", "bh_mdd")
+
+
+def signal_backtest_over_segments(close, next_open, next_close, signals, segments=None, **kw) -> Dict[str, Any]:
+    """``signal_backtest`` per symbol segment; metrics are equal-weight means over symbols (``per_symbol`` kept)."""
+    if not segments:
+        segments = [("all", 0, len(signals))]
+    per = {sym: signal_backtest(close[a:b], next_open[a:b], next_close[a:b], signals[a:b], **kw)
+           for sym, a, b in segments}
+    vals = list(per.values())
+    out = {k: float(np.mean([v[k] for v in vals])) for k in SIGNAL_BT_MEAN_KEYS}
+    first = vals[0]
+    out.update({"execution": first["execution"], "hold": first["hold"], "horizon": first["horizon"],
+                "num_trades": int(sum(v["num_trades"] for v in vals)), "transaction_cost": first["transaction_cost"],
+                "n_bars": int(len(signals))})
+    if len(per) > 1:
+        out["aggregation"] = "equal_weight_mean_across_symbols"
+        out["per_symbol"] = {s: {k: v for k, v in d.items() if not k.startswith("_")} for s, d in per.items()}
+    return out
+
+
+def _block_segments(segments, n_total: int, n_blocks: int):
+    """Split every symbol segment into ``n_blocks`` contiguous time blocks -> list (per block) of segments."""
+    segs = segments or [("all", 0, n_total)]
+    out = [[] for _ in range(n_blocks)]
+    for sym, a, b in segs:
+        edges = np.linspace(a, b, n_blocks + 1).round().astype(int)
+        for j in range(n_blocks):
+            if edges[j + 1] > edges[j]:
+                out[j].append((sym, int(edges[j]), int(edges[j + 1])))
+    return out
+
+
 SIGNAL_THRESHOLD_GRID = tuple(round(float(t), 2) for t in np.arange(0.20, 0.951, 0.05))
+
+
+def _subset_segments(segs):
+    """Concatenated row indices of ``segs`` and the same segments re-based onto that subset."""
+    idx, rel, off = [], [], 0
+    for sym, a, b in segs:
+        idx.append(np.arange(a, b))
+        rel.append((sym, off, off + b - a))
+        off += b - a
+    return (np.concatenate(idx) if idx else np.zeros(0, dtype=np.int64)), rel
 
 
 def select_signal_thresholds(
@@ -764,37 +946,73 @@ def select_signal_thresholds(
     mode: str = "val_f1",
     transaction_cost: float = 0.0005,
     grid: Sequence[float] = SIGNAL_THRESHOLD_GRID,
+    n_blocks: int = 1,
+    execution: str = "next_open",
+    hold: str = "signal",
+    horizon: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Pick ``[t_sell, t_buy]`` on a (validation) ``evaluate_model`` result.
 
-    ``val_f1`` maximizes 3-class macro F1; ``val_return`` maximizes the backtest net return
-    (after ``transaction_cost``). Ties -> higher thresholds (fewer trades). Returns
-    ``{"thresholds", "score", "argmax_score", "mode"}``.
+    ``val_f1`` maximizes 3-class macro F1; ``val_return`` maximizes the legacy same-close backtest net return
+    (after ``transaction_cost``); ``val_sharpe`` maximizes the Sharpe of ``signal_backtest`` with
+    ``execution`` / ``hold`` / ``horizon``. Ties -> higher thresholds (fewer trades).
+
+    ``n_blocks > 1``: every symbol segment is cut into ``n_blocks`` contiguous time blocks, the optimum is found
+    per block and the thresholds are the per-coordinate median of the block optima (more robust to one lucky
+    stretch than a single optimum). Returns ``{"thresholds", "score" (on the whole input), "argmax_score",
+    "mode", "n_blocks", "block_thresholds"}``.
     """
     probs = eval_result["_signal_probs"]
     y_true = eval_result["_true_signals"]
     last_closes = eval_result["_last_closes"]
     segments = eval_result.get("_segments")
-
-    def score(sig: np.ndarray) -> float:
-        if mode == "val_f1":
-            return _macro_f1_3(y_true, sig)
-        if mode == "val_return":
-            return float(_backtest_over_segments(last_closes, sig, segments, transaction_cost)["strategy_return"])
+    next_open = eval_result.get("_next_open")
+    next_close = eval_result.get("_next_close")
+    if mode == "val_sharpe" and next_close is None:
+        raise ValueError("val_sharpe needs _next_open/_next_close in the eval result")
+    if mode not in ("val_f1", "val_return", "val_sharpe"):
         raise ValueError(f"unknown signal_threshold_mode {mode!r}")
 
-    best_key, best = None, None
-    for t_sell in grid:
-        for t_buy in grid:
-            sc = score(apply_signal_thresholds(probs, (t_sell, t_buy)))
-            key = (sc, t_sell + t_buy, t_buy)
-            if best_key is None or key > best_key:
-                best_key, best = key, [float(t_sell), float(t_buy)]
+    def score(sig: np.ndarray, idx, segs) -> float:
+        if mode == "val_f1":
+            return _macro_f1_3(y_true[idx], sig)
+        if mode == "val_return":
+            return float(_backtest_over_segments(last_closes[idx], sig, segs, transaction_cost)["strategy_return"])
+        return float(signal_backtest_over_segments(
+            last_closes[idx], next_open[idx], next_close[idx], sig, segs, execution=execution, hold=hold,
+            horizon=horizon, transaction_cost=transaction_cost)["sharpe"])
+
+    def best_on(idx, segs):
+        p = probs[idx]
+        best_key, best = None, None
+        for t_sell in grid:
+            for t_buy in grid:
+                sc = score(apply_signal_thresholds(p, (t_sell, t_buy)), idx, segs)
+                key = (sc, t_sell + t_buy, t_buy)
+                if best_key is None or key > best_key:
+                    best_key, best = key, [float(t_sell), float(t_buy)]
+        return best, float(best_key[0])
+
+    n = len(y_true)
+    all_idx = np.arange(n)
+    if int(n_blocks) <= 1:
+        thresholds, sc = best_on(all_idx, segments)
+        blocks = None
+    else:
+        blocks = []
+        for segs in _block_segments(segments, n, int(n_blocks)):
+            idx, rel = _subset_segments(segs)
+            if len(idx):
+                blocks.append(best_on(idx, rel)[0])
+        thresholds = [float(np.median([b[0] for b in blocks])), float(np.median([b[1] for b in blocks]))]
+        sc = score(apply_signal_thresholds(probs, thresholds), all_idx, segments)
     return {
         "mode": mode,
-        "thresholds": best,
-        "score": float(best_key[0]),
-        "argmax_score": score(apply_signal_thresholds(probs, None)),
+        "thresholds": thresholds,
+        "score": sc,
+        "argmax_score": score(apply_signal_thresholds(probs, None), all_idx, segments),
+        "n_blocks": int(n_blocks),
+        "block_thresholds": blocks,
     }
 
 
@@ -830,14 +1048,11 @@ def evaluate_model(
         freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=device)
 
     if preprocessor is None:
-        preprocessor = _resolve_dataloader_preprocessor(dataloader)
+        preprocessor = resolve_preprocessor(dataloader)
     if preprocessor is None:
         preprocessor = Preprocessor.identity(config)
     offsets = [int(k) for k in config.future_offset]
-    signal_loss_fn = FocalLoss(
-        alpha=torch.tensor(preprocessor.signal_class_weights, dtype=torch.float32, device=device),
-        gamma=getattr(config, "focal_gamma", 2.0),
-    )
+    signal_loss_fn = build_signal_loss(config, preprocessor)
 
     pred_prices_list: List[np.ndarray] = []
     true_prices_list: List[np.ndarray] = []
@@ -846,6 +1061,8 @@ def evaluate_model(
     pred_changes_list: List[np.ndarray] = []
     true_changes_list: List[np.ndarray] = []
     close_windows_list: List[np.ndarray] = []
+    next_open_list: List[np.ndarray] = []
+    next_close_list: List[np.ndarray] = []
 
     weighted_total_loss = 0.0
     weighted_price_loss = 0.0
@@ -870,20 +1087,12 @@ def evaluate_model(
                 y_price = y_price.unsqueeze(-1)
 
             bsz = int(y_price.shape[0])
-            price_loss = F.mse_loss(out_prices.reshape(-1), y_price.reshape(-1), reduction="mean")
-            mapped_signals = (y_signal + 1).reshape(-1).long()
-            signal_loss = signal_loss_fn(out_signal, mapped_signals)
-            change_loss = F.mse_loss(out_changes.reshape(-1), y_change.reshape(-1), reduction="mean")
-            total_loss = (
-                config.loss_weights[0] * price_loss
-                + config.loss_weights[1] * signal_loss
-                + config.loss_weights[2] * change_loss
-            )
-
-            weighted_total_loss += float(total_loss.item()) * bsz
-            weighted_price_loss += float(price_loss.item()) * bsz
-            weighted_signal_loss += float(signal_loss.item()) * bsz
-            weighted_change_loss += float(change_loss.item()) * bsz
+            losses = last_position_losses(out_prices, out_signal, out_changes, y_price, y_signal, y_change,
+                                          config.loss_weights, signal_loss_fn).tolist()
+            weighted_total_loss += losses[0] * bsz
+            weighted_price_loss += losses[1] * bsz
+            weighted_signal_loss += losses[2] * bsz
+            weighted_change_loss += losses[3] * bsz
             total_samples += bsz
 
             pred_prices_list.append(out_prices.detach().float().cpu().numpy())
@@ -897,6 +1106,9 @@ def evaluate_model(
             else:
                 # synthetic batches without raw closes: flat price -> drift == persistence, no trades
                 close_windows_list.append(np.ones((bsz, inputs[0].shape[1]), dtype=np.float64))
+            nan = np.full(bsz, np.nan)
+            next_open_list.append(batch["next_open"].cpu().numpy().astype(np.float64) if "next_open" in batch else nan)
+            next_close_list.append(batch["next_close"].cpu().numpy().astype(np.float64) if "next_close" in batch else nan)
 
     if total_samples == 0:
         raise ValueError(f"Evaluation dataloader for split '{split_name}' yielded 0 samples")
@@ -937,7 +1149,28 @@ def evaluate_model(
     last_closes = close_windows[:, -1]
     tc = float(getattr(config, "transaction_cost", 0.0005))
     segments = _extract_symbol_segments(dataloader, total_samples)
-    backtest = _backtest_over_segments(last_closes, pred_signals, segments, tc)
+    legacy_backtest = _backtest_over_segments(last_closes, pred_signals, segments, tc)
+    next_open = np.concatenate(next_open_list)
+    next_close = np.concatenate(next_close_list)
+    if not np.isfinite(next_close).all():
+        # batches without bar t+1 prices (synthetic loaders): next close = following sample's close
+        # (segment end: flat), and no open -> same-close execution
+        nxt = np.r_[last_closes[1:], last_closes[-1:]]
+        for _, a, b in (segments or [("all", 0, total_samples)]):
+            nxt[b - 1] = last_closes[b - 1]
+        next_close = np.where(np.isfinite(next_close), next_close, nxt)
+    execution = getattr(config, "backtest_execution", "next_open")
+    open_missing = not np.isfinite(next_open).all()
+    if open_missing:
+        next_open = next_close.copy()
+        if execution == "next_open":
+            execution = "same_close"
+    backtest = signal_backtest_over_segments(
+        last_closes, next_open, next_close, pred_signals, segments, execution=execution,
+        hold=getattr(config, "backtest_hold", "signal"), horizon=getattr(config, "barrier_horizon", None),
+        transaction_cost=tc)
+    backtest["buy_and_hold_gross_return"] = legacy_backtest["buy_and_hold_gross_return"]
+    backtest["execution_fallback_no_open"] = bool(open_missing)
 
     # change head = triple-barrier outcome: metrics on the tb_return ratio and on its log
     pred_change_ratio = np.exp(pred_changes_log)
@@ -1035,6 +1268,8 @@ def evaluate_model(
         "baselines": baselines,
         "classification": classification,
         "backtest": backtest,
+        # legacy optimistic mode (trade at the signal bar's close), kept for comparison with older reports
+        "backtest_same_close_legacy": legacy_backtest,
         "signal_decision": {
             "rule": "argmax" if signal_thresholds is None else "thresholds",
             "thresholds": None if signal_thresholds is None else [float(t) for t in signal_thresholds],
@@ -1045,19 +1280,14 @@ def evaluate_model(
         "_true_signals": true_signals,
         "_last_closes": last_closes,
         "_segments": segments,
+        "_next_open": next_open,
+        "_next_close": next_close,
     }
 
     if print_report:
-        print(format_evaluation_report(result))
+        log.info(format_evaluation_report(result))
 
     return result
-
-
-def _resolve_dataloader_preprocessor(dataloader: Any) -> Optional[Preprocessor]:
-    ds = getattr(dataloader, "dataset", None)
-    if isinstance(ds, ConcatDataset):
-        ds = ds.datasets[0] if ds.datasets else None
-    return getattr(ds, "preprocessor", None)
 
 
 def format_evaluation_report(result: Dict[str, Any]) -> str:
@@ -1122,10 +1352,20 @@ def format_evaluation_report(result: Dict[str, Any]) -> str:
 
     bt = result["backtest"]
     lines.append(
-        f"Backtest (tc={bt['transaction_cost']*100:.3f}%/trade, trades={bt['num_trades']}): "
+        f"Backtest [{bt.get('execution', 'same_close')}, hold={bt.get('hold', 'signal')}] "
+        f"(tc={bt['transaction_cost']*100:.3f}%/trade, entries={bt['num_trades']}): "
         f"Strategy={bt['strategy_return']*100:+.2f}% vs Buy&Hold(net)={bt['buy_and_hold_return']*100:+.2f}% "
         f"(gross={bt['buy_and_hold_gross_return']*100:+.2f}%, excess={bt['excess_return_vs_buy_and_hold']*100:+.2f}%)"
     )
+    if "sharpe" in bt:
+        lines.append(
+            f"  Sharpe={bt['sharpe']:+.2f} (B&H {bt['bh_sharpe']:+.2f}), Sortino={bt['sortino']:+.2f}, "
+            f"MDD={bt['mdd']*100:.1f}% (B&H {bt['bh_mdd']*100:.1f}%), exposure={bt['exposure']:.2f}, "
+            f"turnover={bt['turnover']:.1f}/yr")
+    leg = result.get("backtest_same_close_legacy")
+    if leg is not None:
+        lines.append(f"  legacy same-close backtest: Strategy={leg['strategy_return']*100:+.2f}% vs "
+                     f"Buy&Hold(net)={leg['buy_and_hold_return']*100:+.2f}%")
     return "\n".join(lines)
 
 
@@ -1204,6 +1444,7 @@ def build_run_log_record(
         "baselines": eval_result.get("baselines"),
         "classification": eval_result.get("classification"),
         "backtest": eval_result.get("backtest"),
+        "backtest_same_close_legacy": eval_result.get("backtest_same_close_legacy"),
         "signal_decision": eval_result.get("signal_decision"),
     }
     if metadata is not None:
@@ -1369,6 +1610,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     from train import load_multiscale_stock_data
 
     args = _parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     model, cfg, preprocessor = load_checkpoint(args.checkpoint, device=args.device)
     if args.split_mode is not None:
         cfg.split_mode = args.split_mode
