@@ -23,11 +23,14 @@ import torch.nn.functional as F
 from sklearn.metrics import confusion_matrix, f1_score, precision_recall_fscore_support
 from torch.utils.data import ConcatDataset
 
-from model import FocalLoss, ModelConfig, TransformerModel, precompute_freqs_cis
+from model import FocalLoss, ModelConfig, TransformerModel, model_context_kwargs, precompute_freqs_cis
 from preprocessing import Preprocessor
 
 # Checkpoint layout version. v2 = log-return targets + Preprocessor (scaler) embedded.
-CHECKPOINT_FORMAT_VERSION = 2
+# 3: causal attention + causal conv/patch embedding, symbol vocab + calendar embeddings
+# (config.symbol_vocab / use_* flags). Format 2 (bidirectional attention, symmetric conv) is
+# rejected: same tensor shapes but different function, so its weights cannot be reused.
+CHECKPOINT_FORMAT_VERSION = 3
 
 
 # ---------------------------------------------------------------------------
@@ -858,7 +861,8 @@ def evaluate_model(
             y_signal = labels["signal"].to(device, dtype=torch.float32)
             y_change = labels["change"].to(device, dtype=torch.float32)
 
-            out_prices, out_signal, out_changes = model(inputs, freqs_cis=freqs_cis)
+            out_prices, out_signal, out_changes = model(
+                inputs, freqs_cis=freqs_cis, **model_context_kwargs(model, batch, device))
 
             if out_prices.ndim == 1:
                 out_prices = out_prices.unsqueeze(-1)
@@ -1253,6 +1257,10 @@ def save_checkpoint(
         "feature_cols": list(config.feature_cols),
         "future_offset": list(config.future_offset),
         "preprocessor": preprocessor.to_dict(),
+        # also inside "config"; duplicated here so a checkpoint is easy to inspect
+        "symbol_vocab": list(getattr(config, "symbol_vocab", None) or []),
+        "model_flags": {k: getattr(config, k, None) for k in (
+            "use_symbol_embedding", "use_time_features", "patch_len", "dense_loss", "min_context")},
     }
     if extra:
         payload["extra"] = extra
@@ -1277,15 +1285,22 @@ def load_checkpoint(
     checkpoint_path: str,
     device: Optional[str] = None,
 ) -> Tuple[TransformerModel, ModelConfig, Preprocessor]:
-    """Load a v2 checkpoint -> ``(model, config, preprocessor)``.
+    """Load a v3 checkpoint -> ``(model, config, preprocessor)``.
 
-    Older checkpoints (raw state_dict or P1 dicts without ``format_version``) are rejected:
-    they predicted clamped price ratios from raw-price inputs and cannot be reused.
+    Older checkpoints are rejected: v2 used bidirectional attention and a symmetric
+    (next-bar-peeking) conv embedding without symbol/calendar embeddings; raw state_dicts / P1
+    dicts without ``format_version`` predicted clamped price ratios from raw-price inputs.
     """
     target_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     payload = torch.load(checkpoint_path, map_location=target_device, weights_only=False)
 
     version = payload.get("format_version") if isinstance(payload, dict) else None
+    if version == 2:
+        raise ValueError(
+            f"Checkpoint {checkpoint_path!r} has format_version=2 (bidirectional attention, symmetric "
+            f"conv embedding, no symbol/calendar embeddings); format {CHECKPOINT_FORMAT_VERSION} models are "
+            "causal and its weights compute a different function. Retrain to create a new checkpoint."
+        )
     if version != CHECKPOINT_FORMAT_VERSION:
         raise ValueError(
             f"Unsupported checkpoint {checkpoint_path!r} (format_version={version!r}, expected "

@@ -18,7 +18,7 @@ import torch
 
 from evaluate import apply_signal_thresholds, load_checkpoint
 from model import precompute_freqs_cis
-from preprocessing import prepare_series, read_price_csv
+from preprocessing import prepare_series, read_price_csv, symbol_index
 
 
 def predict_latest(model, config, preprocessor, df: pd.DataFrame, symbol: str = "symbol") -> Dict[str, Any]:
@@ -30,10 +30,15 @@ def predict_latest(model, config, preprocessor, df: pd.DataFrame, symbol: str = 
         )
     x = preprocessor.transform_features(series.features[-config.window_size:])
     h = torch.from_numpy(x).unsqueeze(0).to(config.device)
+    # same model context as training: symbol vocab id (unknown -> UNK 0) + calendar features
+    sym_id = symbol_index(getattr(config, "symbol_vocab", None), symbol)
+    symbol_ids = torch.tensor([sym_id], dtype=torch.long, device=config.device)
+    calendar = torch.from_numpy(series.calendar[-config.window_size:].astype(np.float32)).unsqueeze(0).to(config.device)
     freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=config.device)
     model.eval()
     with torch.no_grad():
-        out_price, out_signal, out_change = model([h], freqs_cis=freqs_cis)
+        out_price, out_signal, out_change = model([h], freqs_cis=freqs_cis, symbol_ids=symbol_ids,
+                                                  calendar=calendar)
     log_ret = preprocessor.denormalize_price(out_price[0].cpu().numpy().astype(np.float64))
     change_log = float(preprocessor.denormalize_change(float(out_change.reshape(-1)[0])))
     probs = torch.softmax(out_signal[0].float(), dim=-1).cpu().numpy()
@@ -45,6 +50,7 @@ def predict_latest(model, config, preprocessor, df: pd.DataFrame, symbol: str = 
         "symbol": symbol,
         "last_timestamp": pd.Timestamp(series.timestamps[-1], unit="s").isoformat(),
         "last_close": last_close,
+        "symbol_id": sym_id,  # 0 = UNK (symbol not in the training vocab)
         "offsets": list(config.future_offset),
         "log_return": log_ret.tolist(),
         "price_ratio": np.exp(log_ret).tolist(),

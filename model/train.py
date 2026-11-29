@@ -13,7 +13,7 @@ from torch.optim.lr_scheduler import LambdaLR, ReduceLROnPlateau
 from torch.utils.data import ConcatDataset, Dataset
 from torch.utils.tensorboard import SummaryWriter
 
-from model import TransformerModel, precompute_freqs_cis, ModelConfig, FocalLoss, load_config
+from model import TransformerModel, precompute_freqs_cis, ModelConfig, FocalLoss, load_config, model_context_kwargs
 from evaluate import (
     append_metrics_log,
     build_run_log_record,
@@ -27,11 +27,15 @@ from evaluate import (
 from preprocessing import (
     Preprocessor,
     SeriesData,
+    build_symbol_vocab,
+    dense_targets,
+    dense_window_ends,
     most_volatile_window_start,
     prepare_series,
     price_log_returns,
     read_price_csv,
     sample_decision_bars,
+    symbol_index,
     valid_sample_mask,
 )
 
@@ -86,6 +90,26 @@ class PreprocessedMultiScaleStockDataset(Dataset):
         self.price_targets = preprocessor.normalize_price(log_ret).astype(np.float32)  # (S, K)
         self.signal_targets = series.labels[bars].astype(np.float32)  # (S,)
         self.change_targets = preprocessor.normalize_change(series.tb_log_return[bars]).astype(np.float32)
+        # model context: symbol vocab id (0 = UNK) and per-row calendar features
+        self.symbol_id = symbol_index(getattr(config, "symbol_vocab", None), self.symbol)
+        self.calendar = np.asarray(series.calendar, dtype=np.float32)  # (N, 3)
+        self._dense = None
+
+    def dense_arrays(self):
+        """Per-row dense targets (normalized like the last-position targets, same train std)
+        + masks, and the dense training window ends. Built once, lazily (train loader only)."""
+        if self._dense is None:
+            d = dense_targets(self.series, self.future_offset, getattr(self.config, "barrier_horizon", 0))
+            self._dense = {
+                "price": self.preprocessor.normalize_price(d["price"]).astype(np.float32),
+                "price_mask": d["price_mask"],
+                "signal": d["signal"].astype(np.float32),
+                "signal_mask": d["signal_mask"],
+                "change": self.preprocessor.normalize_change(d["change"]).astype(np.float32),
+                "change_mask": d["change_mask"],
+                "window_ends": dense_window_ends(len(self.series), self.window_size, self.future_offset),
+            }
+        return self._dense
 
     def get_sample_bar_indices(self, idx):
         """Return global raw-bar index arrays (input_window_indices, future_target_indices)."""
@@ -117,35 +141,63 @@ class DeviceWindowLoader:
     host-to-device copy per batch). Sample order equals ``ConcatDataset`` order, so the
     per-symbol backtest segments of ``evaluate._extract_symbol_segments`` still apply.
     ``shuffle`` draws a new ``torch.randperm`` (global CPU RNG -> seedable) every epoch.
+
+    Every batch also carries ``symbol`` (B,) vocab ids and ``calendar`` (B, W, 3).
+    ``dense=True`` (train loader with ``config.dense_loss``): windows are
+    ``dataset.dense_arrays()["window_ends"]`` (all windows whose last bar has at least the
+    shortest target inside the slice) and each batch has ``dense`` targets + masks per token
+    (patch-end bars when ``patch_len > 1``); ``labels`` then holds the last-token targets
+    (masked entries are 0 there -- use ``dense`` masks).
     """
 
-    def __init__(self, dataset, batch_size, shuffle=False, device="cpu", with_close=True):
+    def __init__(self, dataset, batch_size, shuffle=False, device="cpu", with_close=True, dense=False,
+                 patch_len=1):
         self.dataset = dataset
         self.batch_size = int(batch_size)
         self.shuffle = bool(shuffle)
         self.device = torch.device(device)
         self.with_close = bool(with_close)
+        self.dense = bool(dense)
+        self.patch_len = int(patch_len)
         subs = dataset.datasets if isinstance(dataset, ConcatDataset) else [dataset]
-        feats, closes, starts, prices, signals, changes = [], [], [], [], [], []
+        feats, closes, cals, starts, sym = [], [], [], [], []
+        prices, signals, changes = [], [], []
+        dense_cols = {k: [] for k in ("price", "price_mask", "signal", "signal_mask", "change", "change_mask")}
         offset = 0
         window = None
         for ds in subs:
             window = ds.window_size
             feats.append(ds.features)
             closes.append(ds.close)
-            starts.append(ds.decision_bars.astype(np.int64) - ds.window_size + 1 + offset)
-            prices.append(ds.price_targets)
-            signals.append(ds.signal_targets)
-            changes.append(ds.change_targets)
+            cals.append(ds.calendar)
+            if self.dense:
+                d = ds.dense_arrays()
+                ends = d["window_ends"]
+                for k in dense_cols:
+                    dense_cols[k].append(d[k])
+            else:
+                ends = ds.decision_bars
+                prices.append(ds.price_targets)
+                signals.append(ds.signal_targets)
+                changes.append(ds.change_targets)
+            starts.append(ends.astype(np.int64) - ds.window_size + 1 + offset)
+            sym.append(np.full(len(ends), int(getattr(ds, "symbol_id", 0)), dtype=np.int64))
             offset += len(ds.features)
         dev = self.device
         self.features = torch.from_numpy(np.concatenate(feats).astype(np.float32)).to(dev)
         self.close = torch.from_numpy(np.concatenate(closes).astype(np.float32)).to(dev)
+        self.calendar = torch.from_numpy(np.concatenate(cals).astype(np.float32)).to(dev)
         self.starts = torch.from_numpy(np.concatenate(starts)).to(dev)
-        self.price = torch.from_numpy(np.concatenate(prices).astype(np.float32)).to(dev)
-        self.signal = torch.from_numpy(np.concatenate(signals).astype(np.float32)).to(dev)
-        self.change = torch.from_numpy(np.concatenate(changes).astype(np.float32)).to(dev)
+        self.symbol = torch.from_numpy(np.concatenate(sym)).to(dev)
+        if self.dense:
+            self.dense_rows = {k: torch.from_numpy(np.concatenate(v)).to(dev) for k, v in dense_cols.items()}
+        else:
+            self.price = torch.from_numpy(np.concatenate(prices).astype(np.float32)).to(dev)
+            self.signal = torch.from_numpy(np.concatenate(signals).astype(np.float32)).to(dev)
+            self.change = torch.from_numpy(np.concatenate(changes).astype(np.float32)).to(dev)
         self.window_offsets = torch.arange(int(window), device=dev)
+        # window positions (bar index) of the tokens: patch ends, last token = decision bar
+        self.token_offsets = self.window_offsets[self.patch_len - 1::self.patch_len]
         self.n_samples = int(self.starts.shape[0])
 
     def __len__(self):
@@ -156,11 +208,21 @@ class DeviceWindowLoader:
         for b in range(len(self)):
             lo, hi = b * self.batch_size, min((b + 1) * self.batch_size, self.n_samples)
             idx = order[lo:hi] if order is not None else slice(lo, hi)
-            win = self.starts[idx][:, None] + self.window_offsets  # (B, W) row indices
+            starts = self.starts[idx]
+            win = starts[:, None] + self.window_offsets  # (B, W) row indices
             batch = {
                 'input': [self.features[win]],  # (B, W, F)
-                'labels': {'price': self.price[idx], 'signal': self.signal[idx], 'change': self.change[idx]},
+                'symbol': self.symbol[idx],
+                'calendar': self.calendar[win],
             }
+            if self.dense:
+                rows = starts[:, None] + self.token_offsets  # (B, T') token-end rows
+                dense = {k: v[rows] for k, v in self.dense_rows.items()}
+                batch['dense'] = dense
+                batch['labels'] = {'price': dense['price'][:, -1], 'signal': dense['signal'][:, -1],
+                                   'change': dense['change'][:, -1]}
+            else:
+                batch['labels'] = {'price': self.price[idx], 'signal': self.signal[idx], 'change': self.change[idx]}
             if self.with_close:
                 batch['close_window'] = self.close[win]
             yield batch
@@ -264,6 +326,11 @@ def load_multiscale_stock_data(hourly_paths, daily_paths=None, config=None, prep
     else:
         raise ValueError(f"Unsupported split_mode: {split_mode!r}")
 
+    if getattr(config, 'symbol_vocab', None) is None:
+        # symbol vocab from the train split only (val/test-only symbols -> UNK); kept in the
+        # config, hence in the checkpoint. A given vocab (e.g. from a checkpoint) is reused.
+        config.symbol_vocab = build_symbol_vocab([s.symbol for s in split_series['train']])
+
     if preprocessor is None:
         # Fit ONLY on train-split rows (one global scaler across symbols; see README).
         preprocessor = Preprocessor.fit(split_series['train'], config)
@@ -287,6 +354,10 @@ def load_multiscale_stock_data(hourly_paths, daily_paths=None, config=None, prep
             shuffle=(name == 'train'),
             device=config.device,
             with_close=(name != 'train'),  # raw closes are only needed for evaluation
+            # dense (every-position) targets for the training loss only; val/test keep the
+            # last-position samples so the val objective and all metrics keep their meaning
+            dense=(name == 'train' and bool(getattr(config, 'dense_loss', False))),
+            patch_len=int(getattr(config, 'patch_len', 1)),
         ))
 
     train_dl, valid_dl, test_dl = loaders
@@ -360,27 +431,60 @@ def build_signal_loss(config, preprocessor):
     )
 
 
+def dense_position_weights(n_tokens, config, device):
+    """(T',) loss weight per token: 0 before ``min_context`` (bar index of the token end),
+    uniform or linear (~ bar index + 1) after; the last token always counts."""
+    patch = int(getattr(config, "patch_len", 1))
+    bar_idx = torch.arange(n_tokens, device=device, dtype=torch.float32) * patch + (patch - 1)
+    keep = bar_idx >= float(getattr(config, "min_context", 0))
+    keep[-1] = True
+    w = keep.float()
+    if getattr(config, "dense_weighting", "uniform") == "linear":
+        w = w * (bar_idx + 1.0) / float(config.window_size)
+    return w
+
+
+def _masked_mean(values, weights):
+    return (values * weights).sum() / weights.sum().clamp_min(1e-12)
+
+
 def compute_losses(model, batch, freqs_cis, config, signal_loss_fn):
     """Return the 4 task losses ``(total, price, signal, change)`` (fp32) and the batch size.
 
-    attention_mask is intentionally NOT passed: every window is a fixed-length slice of past
-    bars (no padding) and targets lie strictly after the window, so bidirectional attention
-    inside the window leaks no future data.
+    Attention is causal (model default). Batches with ``dense`` targets (train loader with
+    ``config.dense_loss``) are scored at every token: masked (and position-weighted) mean over
+    valid (sample, position[, offset]) entries. Other batches use the last position only.
     """
     dev = config.device
     x = batch['input'][0].to(dev, dtype=torch.float32, non_blocking=True)
+    ctx = model_context_kwargs(model, batch, dev)
+    dense = batch.get('dense')
+    w = config.loss_weights
+    if dense is not None:
+        with autocast_context(config):
+            out_prices, out_signal, out_change = model([x], freqs_cis=freqs_cis, all_positions=True, **ctx)
+        pos_w = dense_position_weights(out_prices.shape[1], config, out_prices.device)  # (T',)
+        pm = dense['price_mask'].to(dev).float() * pos_w[None, :, None]
+        price_loss = _masked_mean((out_prices.float() - dense['price'].to(dev)) ** 2, pm)
+        sm = dense['signal_mask'].to(dev).float() * pos_w[None, :]
+        sig_t = (dense['signal'].to(dev) + 1).long().reshape(-1)
+        signal_loss = signal_loss_fn(out_signal.float().reshape(-1, 3), sig_t, sample_weight=sm.reshape(-1))
+        cm = dense['change_mask'].to(dev).float() * pos_w[None, :]
+        change_loss = _masked_mean((out_change.float() - dense['change'].to(dev)) ** 2, cm)
+        total = w[0] * price_loss + w[1] * signal_loss + w[2] * change_loss
+        return torch.stack([total, price_loss, signal_loss, change_loss]), int(x.shape[0])
+
     labels = batch['labels']
     y_price = labels['price'].to(dev, dtype=torch.float32, non_blocking=True)
     y_signal = labels['signal'].to(dev, dtype=torch.float32, non_blocking=True).reshape(-1)
     y_change = labels['change'].to(dev, dtype=torch.float32, non_blocking=True).reshape(-1)
     with autocast_context(config):
-        out_prices, out_signal, out_change = model([x], freqs_cis=freqs_cis)
+        out_prices, out_signal, out_change = model([x], freqs_cis=freqs_cis, **ctx)
     # All regression targets are normalized log returns (train-split std per offset),
     # so MSE weighs every horizon and the change head on a comparable scale.
     price_loss = F.mse_loss(out_prices.float().reshape(-1), y_price.reshape(-1))
     signal_loss = signal_loss_fn(out_signal.float(), (y_signal + 1).long())
     change_loss = F.mse_loss(out_change.float().reshape(-1), y_change)
-    w = config.loss_weights
     total = w[0] * price_loss + w[1] * signal_loss + w[2] * change_loss
     return torch.stack([total, price_loss, signal_loss, change_loss]), int(y_price.shape[0])
 

@@ -127,7 +127,8 @@ def test_no_weight_decay_for_norm_and_bias(tiny_config):
     names = {id(p): n for n, p in model.named_parameters()}
     nd = {names[id(p)] for p in no_decay["params"]}
     d = {names[id(p)] for p in decay["params"]}
-    assert all(n.endswith(".bias") or "norm" in n for n in nd)
+    assert all(n.endswith(".bias") or "norm" in n or "embedding" in n for n in nd)
+    assert "symbol_embedding.weight" in nd and "session_embedding.weight" in nd
     assert any("norm" in n for n in nd) and any(n.endswith(".bias") for n in nd)
     assert all(p.ndim >= 2 for p in decay["params"])
     assert "layers.0.attention.qkv_proj.weight" in d and "conv1d.conv.weight" in d
@@ -164,8 +165,9 @@ def test_sdpa_matches_manual_attention(tiny_config, use_mask):
     x = torch.randn(3, tiny_config.window_size, tiny_config.dim_model)
     freqs = precompute_freqs_cis(tiny_config.window_size, tiny_config.dim_head)
     mask = create_attention_mask(x + 1.0) if use_mask else None  # causal (no padding rows)
+    causal = create_attention_mask(x + 1.0)  # mask=None means causal attention (is_causal=True)
     with torch.no_grad():
-        ref = _manual_attention(attn, x, freqs, mask)
+        ref = _manual_attention(attn, x, freqs, causal)
         out = attn(x, freqs, mask=mask)
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
 

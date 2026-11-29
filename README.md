@@ -1,12 +1,12 @@
 # Sample_Chart_Model
 
-1시간봉(1h) 주가 차트 window를 입력으로 받아 세 가지를 동시에 예측하는 Transformer(RoPE, 3개 head)다.
+1시간봉(1h) 주가 차트 window를 입력으로 받아 세 가지를 동시에 예측하는 causal Transformer(RoPE, 3개 head)다.
 
 - **price head**: horizon(`future_offset`, 기본 1·3·7·14·30봉)별 log return `log(close[t+k]/close[t])`
 - **signal head**: triple-barrier 라벨 3-class(−1 매도 / 0 보유 / 1 매수)
 - **change head**: triple-barrier 결과 수익률 `log(tb_return)`
 
-> **상태**: P0~P5 수정과 2차 개선(best checkpoint·early stopping, 작은 모델, warmup+cosine, 변동성 장벽 라벨, val 임계값 신호, 다중 seed·walk-forward, SDPA·device loader) 이후에도 **실데이터 학습은 한 번도 하지 않았다.** 아래 "알려진 제약" 참고.
+> **상태**: P0~P5 수정, 2차 개선(best checkpoint·early stopping, 작은 모델, warmup+cosine, 변동성 장벽 라벨, val 임계값 신호, 다중 seed·walk-forward, SDPA·device loader), 3차 구조 변경(causal attention·causal conv, 모든 위치 dense loss, symbol·달력 embedding) 이후에도 **실데이터 학습은 한 번도 하지 않았다.** 아래 "알려진 제약" 참고.
 
 ## 데이터 흐름
 
@@ -21,10 +21,12 @@ data/*.csv (Date, open, high, low, close, volume [+ 예전 지표 열, 무시])
 시간순 split: train | purge/embargo | val | purge/embargo | test      (evaluate.compute_chronological_splits)
    │
    ├─ train 행만으로 Preprocessor.fit: feature mean/std, offset별 target std, 클래스 가중치
+   ├─ train split symbol로 symbol vocab(config.symbol_vocab, 모르는 symbol = UNK 0)
    ▼
-DeviceWindowLoader (데이터를 device에 한 번 올리고 index로 window gather, train만 shuffle)
+DeviceWindowLoader (데이터를 device에 한 번 올리고 index로 window gather, train만 shuffle·dense target)
    ▼
-TransformerModel ──► loss(MSE + 가중 CE + MSE) ──► train_model (epoch마다 val 목표 loss → best 가중치 / early stopping)
+TransformerModel(causal) ──► loss(MSE + 가중 CE + MSE; train은 모든 위치, val은 마지막 위치)
+   ──► train_model (epoch마다 val 목표 loss → best 가중치 / early stopping)
    │                                                                     │
    │                             best 가중치로: val에서 신호 임계값 선택 → val·test 평가 각 1회 → save_checkpoint
    ▼                                                                     ▼
@@ -41,6 +43,16 @@ evaluate_model: persistence/drift baseline 대비 skill, 방향 정확도, 3-cla
 - 클래스 불균형 보정은 하나만 쓴다: 가중 CE(`focal_gamma=0`) + train split의 sqrt 역빈도 가중치(`class_weight_mode="sqrt_inv_freq"`). 예전처럼 역빈도 가중치와 focal γ=2를 함께 쓰면 소수 클래스를 이중으로 키운다. focal은 `focal_gamma>0`, 다른 가중치는 `class_weight_mode`/`signal_loss_weights`로 고른다.
 - 신호→포지션: argmax 대신 val split에서 고른 확률 임계값 `[t_sell, t_buy]`를 쓴다(`signal_threshold_mode="val_f1"`: val 3-class macro F1 최대, 0.20~0.95 / 0.05 간격 격자). p_buy ≥ t_buy 이고 p_buy ≥ p_sell 이면 매수, 아니고 p_sell ≥ t_sell 이면 매도, 나머지는 보유. 고른 값은 checkpoint config의 `signal_thresholds`에 저장되어 evaluate.py·predict.py가 그대로 쓴다. `"val_return"`은 val backtest 순수익 최대, `"none"`은 argmax(또는 직접 준 값).
 - 평가는 모델 출력을 `exp(z·std_k)` 가격 비율로 되돌려 persistence(비율 1) 대비 MSE/skill을 계산한다.
+
+### 모델 구조 (checkpoint format 3)
+- **causal**: 위치 t의 출력은 t 이하 봉만 본다. attention은 SDPA `is_causal=True`, 입력 embedding은 왼쪽만 padding하는 `CausalConv1d(k=3)`(예전 `padding=1` conv는 다음 봉과 오른쪽 0-padding을 봤다). `tests/test_arch_causal.py`가 t+1 이후 입력(feature·달력)을 바꿔도 t 이하 출력이 그대로인지 검사한다.
+- **dense loss**(`dense_loss=true`): 학습 때 window의 모든 위치 t에서 세 head를 학습한다. target은 마지막 위치와 같은 정의·같은 train std 정규화(price: `log(close[t+k]/close[t])`, signal/change: t의 triple-barrier 라벨/결과). split 조각 밖으로 나가는 target은 mask한다: price는 `t+k`, signal/change는 `t+barrier_horizon`이 조각 끝을 넘으면 제외(라벨은 전체 시계열에서 계산되므로 purge 구간·다음 split을 보지 않게 하기 위함). 라벨이 NaN인 위치도 제외. loss는 유효 위치의 (가중) 평균이고, window 내 봉 위치가 `min_context`(16)보다 작은 위치는 제외한다(마지막 위치는 항상 포함). `dense_weighting="linear"`면 뒤 위치일수록 가중치가 크다.
+  - dense 모드의 train window는 마지막 봉이 가장 짧은 horizon target을 조각 안에 갖는 모든 window(`dense_window_ends`)라, last-position 샘플보다 `max(future_offset) − min(future_offset)`개 정도 많다(긴 horizon은 mask).
+  - val 목표(early stopping)·평가·predict·신호 임계값·클래스 가중치는 모두 **마지막 위치만** 쓴다. 그래서 지표 의미는 이전과 같고, train loss(dense)와 val loss(마지막 위치)는 직접 비교하지 않는다.
+- **patching**(`patch_len`, 기본 1=끔): `patch_len`봉을 Linear로 한 token으로 묶는다. 마지막 patch가 결정 봉에서 끝나도록 정렬하고, dense target은 각 patch의 끝 봉에 맞춘다. `window_size`의 약수여야 한다.
+- **symbol embedding**(`use_symbol_embedding`): ticker key(`preprocessing.symbol_key`, 파일명 첫 `_` 앞, 대문자)를 train split에서 모은 vocab(`config.symbol_vocab`, checkpoint에 저장)으로 id화한다. id 0은 UNK(vocab에 없는 symbol, cross_symbol 모드의 val/test 등). 학습 중 `symbol_dropout`(0.1) 확률로 UNK로 바꿔 UNK embedding도 학습되게 한다.
+- **달력 feature**(`use_time_features`): 봉 timestamp에서 공통 전처리(`preprocessing.calendar_features`)로 만든다. 세션 내 봉 순번(같은 날짜의 몇 번째 봉, 23에서 자름 — 시간대·서머타임에 영향 없음)과 요일은 learned embedding, 이전 봉과의 간격 `log1p(시간)`(야간·주말 gap)은 Linear. 모두 t와 t−1의 timestamp만 써서 미리 알 수 있는 값이다.
+- checkpoint `format_version=3`은 vocab·구조 플래그(`symbol_vocab`, `model_flags`)를 담는다. format 2는 텐서 모양은 같아도 함수가 달라(양방향 attention, 대칭 conv) 명확한 오류로 거부한다. 다시 학습해야 한다.
 
 ## 파일 구성
 
@@ -92,12 +104,12 @@ pwsh scripts/test.ps1 [pytest 인자]                  # 같은 일을 CUDA를 �
 ## 학습 (명령만; 실데이터 학습은 아직 안 돌렸다)
 
 학습 규칙(기본값은 `configs/default.toml`):
-- 모델: dim 128 / ff 256 / 2층 / head 4 / dropout 0.2(attention 확률 dropout은 0). 약 0.27M 파라미터.
+- 모델: dim 128 / ff 256 / 2층 / head 4 / dropout 0.2(attention 확률 dropout은 0). 약 0.28M 파라미터(symbol·달력 embedding 포함).
 - AdamW lr 3e-4, weight decay 0.05(bias·norm 가중치는 0), 전체 예정 step의 5% 선형 warmup 후 step 단위 cosine으로 1e-5까지. grad clip 1.0. `lr_schedule="plateau"`면 val 목표 loss로 ReduceLROnPlateau.
 - epoch마다 val에서 **학습 목표와 같은 loss**(가중 multitask loss, 정규화된 log-return 공간)만 계산한다. 이 값이 가장 낮은 epoch의 가중치를 보관하고, `early_stopping_patience`(15) epoch 동안 나아지지 않으면 멈춘다. 끝나면 best 가중치로 돌아가 전체 평가 리포트를 val·test 각 1회만 출력한다(test는 한 번만 평가). checkpoint도 best 가중치다.
 - epoch마다 task별 loss(price/signal/change/total)를 train·val 각각 출력하고 TensorBoard `Loss/train_*`, `Loss/validation_*`에 기록한다. 가중치 `loss_weights`는 이 크기를 보고 조정한다.
 - `num_seeds=N`이면 seed, seed+1, …로 N번, `walk_forward_folds=K`(chronological 전용)면 확장형 fold K개마다 학습한다. fold j는 시계열 앞쪽 `1 − (K−1−j)·test_ratio` 비율만 써서 같은 split 규칙을 적용한다(train이 늘고 val/test가 뒤로 이동). run이 2개 이상이면 checkpoint·TensorBoard 경로에 `_seed<s>_fold<f>`가 붙고, `metrics.jsonl`에 `record_type="aggregate"` 줄(val, test)로 지표별 `mean/std(표본)/n/values`가 추가된다.
-- 속도: attention은 `F.scaled_dot_product_attention`, forward마다의 NaN/Inf 검사는 `debug_checks=true`일 때만, loss는 device tensor로 누적해 epoch당 한 번만 host로 옮긴다. `amp="auto"`는 CUDA(bf16 지원)에서만 bf16 autocast(CPU는 끔). 데이터는 작아서 `DeviceWindowLoader`가 feature/target을 device에 한 번 올리고 batch마다 index로 window를 gather한다(빈 daily tensor, padding, 안 쓰는 causal mask 생성 없음).
+- 속도: attention은 `F.scaled_dot_product_attention`, forward마다의 NaN/Inf 검사는 `debug_checks=true`일 때만, loss는 device tensor로 누적해 epoch당 한 번만 host로 옮긴다. `amp="auto"`는 CUDA(bf16 지원)에서만 bf16 autocast(CPU는 끔). 데이터는 작아서 `DeviceWindowLoader`가 feature/target을 device에 한 번 올리고 batch마다 index로 window를 gather한다(빈 daily tensor, padding, mask tensor 생성 없음: causal은 SDPA `is_causal`). dense target·mask도 symbol별로 한 번 계산해 행 index로 gather한다.
 
 ```sh
 python model/train.py --data data/AAPL_1h_2023-08-15_2025-08-14.csv data/GOOGL_1h_2023-08-15_2025-08-14.csv \
@@ -114,7 +126,7 @@ python model/evaluate.py --checkpoint checkpoints/xxx.pt --data data/AAPL_1h_...
 python model/predict.py  --checkpoint checkpoints/xxx.pt --data data/AAPL_1h_....csv
 ```
 
-평가와 예측은 checkpoint에 저장된 scaler를 그대로 쓰고 다시 fit하지 않는다. checkpoint는 `format_version=2`(weights, config, feature_cols, future_offset, Preprocessor)이며, 이전 형식(`.pth`, raw state_dict, P1 dict)은 입력·출력 형식이 달라 명확한 오류와 함께 거부한다. 다시 학습해야 한다.
+평가와 예측은 checkpoint에 저장된 scaler를 그대로 쓰고 다시 fit하지 않는다. checkpoint는 `format_version=3`(weights, config(symbol_vocab 포함), feature_cols, future_offset, Preprocessor, model_flags)이며, 이전 형식(format 2, `.pth`, raw state_dict, P1 dict)은 명확한 오류와 함께 거부한다. 다시 학습해야 한다. predict 결과의 `symbol_id`가 0이면 학습 vocab에 없는 symbol(UNK)이다.
 
 **지표·로그 위치**: `runs/metrics.jsonl`. 한 줄이 JSON 한 개이며 `timestamp, git_commit, seed, split_mode, split_name, config, n_samples, loss, per_offset, aggregate, baselines, classification, backtest`(+`metadata.checkpoint_path`)를 담는다. 평가 CLI에서는 `--no-log`로 끈다.
 
@@ -139,7 +151,8 @@ CSV 재생성: 저장소 루트에서 notebook을 열고 cell 1 값을 정한 �
 - AMP(bf16)와 GPU 경로는 테스트하지 않았다(테스트는 CPU 전용).
 
 - **실데이터 학습·평가를 한 번도 하지 않았다.** 테스트는 합성 데이터의 동작(누수 없음, 왕복 변환, 1 step 갱신, 끝까지 도는 파이프라인)만 확인한다. 성능·과적합·backtest 수익은 미검증이다.
-- 예전 checkpoint(`.pth`)는 호환되지 않는다(RoPE 수정, layer별 가중치, 입출력 형식 변경). 재학습 필요.
+- 예전 checkpoint(`.pth`, format 2)는 호환되지 않는다(RoPE 수정, layer별 가중치, 입출력 형식, causal 구조 변경). 재학습 필요.
+- dense loss·patching·symbol/달력 embedding이 실제 성능에 주는 효과는 미검증이다(합성 데이터의 동작만 확인). 하루 봉 수가 24를 넘는 데이터(예: 15분봉)는 세션 순번이 23에서 잘린다.
 - `daily_paths`는 무시한다(모델은 hourly window만 사용).
 - `reinit_percent`는 예약 필드로 아직 쓰이지 않는다. `val_clip_range`는 기본 0(끔).
 - symbol 공통 scaler를 쓴다. symbol별 scaler와의 비교는 하지 않았다.

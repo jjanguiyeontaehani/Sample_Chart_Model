@@ -128,6 +128,60 @@ def compute_features(raw: pd.DataFrame, feature_cols: Sequence[str], volume_z_wi
 
 
 # ---------------------------------------------------------------------------
+# Calendar features and symbol keys (model context, known in advance -> no leakage)
+# ---------------------------------------------------------------------------
+
+
+def calendar_features(timestamps) -> np.ndarray:
+    """``(N, 3)`` float32 ``[session_index, weekday, log_gap]`` per bar from unix seconds.
+
+    - ``session_index``: number of earlier bars on the same calendar date (0 = first bar of
+      the day), clipped to 23. Robust to timezone / DST shifts, unlike the wall-clock hour.
+    - ``weekday``: Monday = 0 .. Sunday = 6 (date of the bar timestamp as stored in the CSV).
+    - ``log_gap``: ``log1p(hours since the previous bar)``; 0 for the first bar. Overnight and
+      weekend gaps stand out (hourly bars: 1h -> 0.69, overnight ~17.5h -> 2.9, weekend -> ~4.2).
+
+    Each value at bar t uses timestamps t and t-1 only.
+    """
+    ts = np.asarray(timestamps, dtype=np.float64)
+    n = len(ts)
+    out = np.zeros((n, 3), dtype=np.float32)
+    if n == 0:
+        return out
+    day = np.floor(ts / 86400.0).astype(np.int64)
+    idx = np.arange(n)
+    new_day = np.ones(n, dtype=bool)
+    new_day[1:] = day[1:] != day[:-1]
+    day_start = np.maximum.accumulate(np.where(new_day, idx, 0))
+    out[:, 0] = np.minimum(idx - day_start, 23)
+    out[:, 1] = (day + 3) % 7  # 1970-01-01 was a Thursday
+    gap_h = np.zeros(n)
+    gap_h[1:] = np.maximum(np.diff(ts), 0.0) / 3600.0
+    out[:, 2] = np.log1p(gap_h)
+    return out
+
+
+def symbol_key(name: str) -> str:
+    """Ticker key used by the symbol embedding: ``"data/AAPL_1h_2023-...csv"`` -> ``"AAPL"``."""
+    import os
+
+    base = os.path.splitext(os.path.basename(str(name)))[0]
+    return base.split("_")[0].strip().upper() or "UNK"
+
+
+def build_symbol_vocab(symbols: Sequence[str]) -> List[str]:
+    """Sorted unique ticker keys (vocab id = position + 1; id 0 is UNK)."""
+    return sorted({symbol_key(s) for s in symbols})
+
+
+def symbol_index(vocab, name: str) -> int:
+    """Vocab id of ``name`` (0 = UNK when absent or no vocab)."""
+    key = symbol_key(name)
+    vocab = list(vocab or [])
+    return vocab.index(key) + 1 if key in vocab else 0
+
+
+# ---------------------------------------------------------------------------
 # Raw CSV reading and per-symbol series preparation
 # ---------------------------------------------------------------------------
 
@@ -159,6 +213,13 @@ class SeriesData:
     labels: np.ndarray  # (N,) float in {-1, 0, 1}, NaN when the barrier outcome is unknown
     tb_log_return: np.ndarray  # (N,) log(tb_return), NaN when unknown
     warmup_dropped: int  # raw rows removed at the start (raw index = local index + this)
+    # (N, 3) float32 [session bar index, day of week, log1p(gap hours)] from calendar_features;
+    # None -> derived from ``timestamps`` (the first row then has gap 0).
+    calendar: np.ndarray = None
+
+    def __post_init__(self):
+        if self.calendar is None:
+            self.calendar = calendar_features(self.timestamps)
 
     def __len__(self) -> int:
         return len(self.close)
@@ -173,6 +234,7 @@ class SeriesData:
             labels=self.labels[slc],
             tb_log_return=self.tb_log_return[slc],
             warmup_dropped=self.warmup_dropped + start,
+            calendar=self.calendar[slc],
         )
 
 
@@ -247,6 +309,7 @@ def prepare_series(df: pd.DataFrame, config: Any, symbol: str = "symbol") -> Ser
         )
 
     ts = df["Date"].to_numpy(dtype="datetime64[ns]").astype("int64") / 1e9
+    calendar = calendar_features(ts)  # on the full series, so the first kept bar has a real gap
     return SeriesData(
         symbol=symbol,
         timestamps=ts[warmup:].astype(np.float64),
@@ -255,6 +318,7 @@ def prepare_series(df: pd.DataFrame, config: Any, symbol: str = "symbol") -> Ser
         labels=labels[warmup:],
         tb_log_return=tb_log[warmup:],
         warmup_dropped=warmup,
+        calendar=calendar[warmup:],
     )
 
 
@@ -286,6 +350,47 @@ def price_log_returns(close: np.ndarray, decision_bars: np.ndarray, future_offse
 
 def valid_sample_mask(series: SeriesData, decision_bars: np.ndarray) -> np.ndarray:
     return np.isfinite(series.labels[decision_bars]) & np.isfinite(series.tb_log_return[decision_bars])
+
+
+def dense_targets(series: SeriesData, future_offset: Sequence[int], barrier_horizon: int) -> Dict[str, np.ndarray]:
+    """Per-row targets + validity masks for the dense (every-position) loss of one split slice.
+
+    Row t: ``price[t, i] = log(close[t+k_i] / close[t])`` valid iff ``t + k_i < len(series)``;
+    ``signal[t]`` / ``change[t]`` (triple-barrier label / log tb_return) valid iff finite and
+    ``t + barrier_horizon < len(series)``, i.e. the barrier window stays inside the slice (the
+    labels were computed on the full series and would otherwise peek into the purge gap or the
+    next split). Invalid entries are 0 and must be masked out. Unnormalized (raw log returns).
+    """
+    n = len(series)
+    offs = [int(k) for k in future_offset]
+    close = np.asarray(series.close, dtype=np.float64)
+    price = np.zeros((n, len(offs)), dtype=np.float64)
+    price_mask = np.zeros((n, len(offs)), dtype=bool)
+    for i, k in enumerate(offs):
+        if n > k:
+            price[: n - k, i] = np.log(close[k:] / close[: n - k])
+            price_mask[: n - k, i] = True
+    inside = np.arange(n) + int(barrier_horizon) < n
+    signal_mask = inside & np.isfinite(series.labels)
+    change_mask = inside & np.isfinite(series.tb_log_return)
+    return {
+        "price": price,
+        "price_mask": price_mask,
+        "signal": np.where(signal_mask, series.labels, 0.0),
+        "signal_mask": signal_mask,
+        "change": np.where(change_mask, series.tb_log_return, 0.0),
+        "change_mask": change_mask,
+    }
+
+
+def dense_window_ends(n_local: int, window_size: int, future_offset: Sequence[int]) -> np.ndarray:
+    """Last-bar indices of the dense-loss training windows: every window inside the slice
+    whose last bar still has its shortest-horizon target in the slice (targets that do not
+    fit are masked by ``dense_targets``)."""
+    last = n_local - 1 - int(min(future_offset))
+    if last < window_size - 1:
+        return np.zeros(0, dtype=np.int64)
+    return np.arange(window_size - 1, last + 1, dtype=np.int64)
 
 
 # ---------------------------------------------------------------------------

@@ -96,6 +96,26 @@ class ModelConfig:
     transaction_cost: float = 0.0005  # per-trade (one-way) transaction cost for backtest (0.05%)
     metrics_log_path: str = "runs/metrics.jsonl"  # structured JSONL run log (None to disable)
     checkpoint_path: str = None  # if set, train_model saves a self-describing checkpoint here
+    # Causal architecture (checkpoint format 3). Attention is always causal and the input
+    # embedding only looks back, so the output at position t depends on bars <= t only.
+    # dense_loss: train every head at every window position t (targets t -> t+k inside the
+    # split slice, masked otherwise); evaluation / predict / val objective use the last position.
+    dense_loss: bool = True
+    min_context: int = 16  # dense loss skips window positions (bar index) < this; last position always kept
+    dense_weighting: str = "uniform"  # "uniform" | "linear" (weight ~ position + 1: later positions count more)
+    # Patch tokens: groups of patch_len consecutive bars -> one token (Linear), aligned so the
+    # last token ends at the decision bar. 1 = one token per bar with a causal Conv1d(k=3).
+    patch_len: int = 1
+    # Symbol embedding: vocab (ticker keys, preprocessing.symbol_key) is built from the train
+    # split by train.load_multiscale_stock_data and stored here / in the checkpoint.
+    # Index 0 = UNK (unknown symbol); symbol_dropout = prob. of replacing the id by UNK in
+    # training so UNK learns a generic embedding.
+    use_symbol_embedding: bool = True
+    symbol_vocab: list = None
+    symbol_dropout: float = 0.1
+    # Calendar embeddings from bar timestamps (known in advance): session bar index
+    # (bar number within the day, clipped to 23), day of week, log1p(hours since previous bar).
+    use_time_features: bool = True
 
     def __post_init__(self):
         if self.split_mode not in ("chronological", "cross_symbol"):
@@ -116,6 +136,7 @@ class ModelConfig:
             "class_weight_mode": ("sqrt_inv_freq", "inv_freq", "none"),
             "signal_threshold_mode": ("val_f1", "val_return", "none"),
             "amp": ("auto", "bf16", "off"),
+            "dense_weighting": ("uniform", "linear"),
         }
         for name, allowed in choices.items():
             if getattr(self, name) not in allowed:
@@ -126,6 +147,14 @@ class ModelConfig:
                 raise ValueError("signal_thresholds must be [sell_threshold, buy_threshold]")
         if int(self.num_seeds) < 1 or int(self.walk_forward_folds) < 1:
             raise ValueError("num_seeds and walk_forward_folds must be >= 1")
+        self.patch_len = int(self.patch_len)
+        if self.patch_len < 1 or self.window_size % self.patch_len != 0:
+            raise ValueError(f"patch_len must be >= 1 and divide window_size={self.window_size}, got {self.patch_len}")
+        self.min_context = max(0, int(self.min_context))
+        if self.symbol_vocab is not None:
+            self.symbol_vocab = [str(s) for s in self.symbol_vocab]
+            if len(set(self.symbol_vocab)) != len(self.symbol_vocab):
+                raise ValueError(f"symbol_vocab has duplicates: {self.symbol_vocab}")
 
 class Conv1d(nn.Module):
     def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0):
@@ -134,7 +163,26 @@ class Conv1d(nn.Module):
 
     def forward(self, x):
         return self.conv(x.transpose(1, 2)).transpose(1, 2)
-    
+
+
+class CausalConv1d(nn.Module):
+    """Conv1d over time with left padding only: output t sees inputs t-k+1 .. t (never t+1..)."""
+
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3):
+        super().__init__()
+        self.left_pad = int(kernel_size) - 1
+        self.conv = nn.Conv1d(in_channels, out_channels, kernel_size, padding=0)
+
+    def forward(self, x):  # (B, T, C_in) -> (B, T, C_out)
+        x = F.pad(x.transpose(1, 2), (self.left_pad, 0))
+        return self.conv(x).transpose(1, 2)
+
+
+# calendar tensor layout (B, T, CALENDAR_DIM): [session bar index, day of week, log1p(gap hours)]
+CALENDAR_DIM = 3
+NUM_SESSION_SLOTS = 24
+NUM_WEEKDAYS = 7
+
 def precompute_freqs_cis(max_len: int, dim_head: int, device: str = 'cpu') -> torch.Tensor:
     freqs = torch.arange(0, dim_head // 2, dtype=torch.float32, device=device)
     freqs = 1.0 / (10000 ** (freqs / (dim_head // 2)))
@@ -196,7 +244,8 @@ class MultiHeadAttention(nn.Module):
 
     def forward(self, x, freqs_cis, mask=None):
         """``mask``: optional bool tensor broadcastable to (B, H, T, T); True = masked out
-        (same convention as ``create_attention_mask``)."""
+        (same convention as ``create_attention_mask``, which already includes the causal part).
+        Without a mask attention is causal (``is_causal=True``): position t attends to <= t."""
         batch_size, seq_len, _ = x.size()
 
         xqkv = self.qkv_proj(x).chunk(3, dim=-1)
@@ -211,6 +260,7 @@ class MultiHeadAttention(nn.Module):
             q, k, xv,
             attn_mask=None if mask is None else ~mask,
             dropout_p=self.dropout.p if self.training else 0.0,
+            is_causal=mask is None,
         )
         out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, self.dim_model)
 
@@ -270,6 +320,13 @@ class TransformerLayer(nn.Module):
     
 
 class TransformerModel(nn.Module):
+    """Causal Transformer over a window of bars.
+
+    Position t only sees bars <= t (left-padded causal conv or causal patches + causal
+    attention), so the heads can be trained at every position (``all_positions=True``,
+    dense loss) while evaluation / predict read the last position (default).
+    """
+
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.max_len = config.window_size * config.input_feature_variants
@@ -277,14 +334,29 @@ class TransformerModel(nn.Module):
         self.input_size = config.input_size
         self.layer_count = config.num_layers
         self.debug_checks = bool(getattr(config, "debug_checks", False))
+        self.patch_len = int(getattr(config, "patch_len", 1))
 
-        self.conv1d = Conv1d(config.input_size, config.dim_model, kernel_size=3, padding=1)
+        if self.patch_len == 1:
+            # attribute name kept ("conv1d.conv.weight"): weight decay groups key on it
+            self.conv1d = CausalConv1d(config.input_size, config.dim_model, kernel_size=3)
+        else:
+            # non-overlapping patches of patch_len bars, last patch ends at the decision bar
+            self.patch_proj = nn.Linear(config.input_size * self.patch_len, config.dim_model)
+        # symbol vocab: index 0 = UNK, i + 1 = config.symbol_vocab[i]
+        self.num_symbols = len(getattr(config, "symbol_vocab", None) or []) + 1
+        self.symbol_dropout = float(getattr(config, "symbol_dropout", 0.0))
+        self.symbol_embedding = (
+            nn.Embedding(self.num_symbols, config.dim_model)
+            if getattr(config, "use_symbol_embedding", False) else None
+        )
+        self.use_time_features = bool(getattr(config, "use_time_features", False))
+        if self.use_time_features:
+            self.session_embedding = nn.Embedding(NUM_SESSION_SLOTS, config.dim_model)
+            self.weekday_embedding = nn.Embedding(NUM_WEEKDAYS, config.dim_model)
+            self.gap_proj = nn.Linear(1, config.dim_model)
         self.embedding_dropout = nn.Dropout(config.dropout)
 
-        # Independent weights per layer. NOTE: this renames state_dict keys from
-        # "layer.*" (one shared layer) to "layers.{i}.*", so checkpoints saved before
-        # this change cannot be loaded with load_state_dict (and the RoPE fix changes
-        # the function anyway) -- retrain instead.
+        # Independent weights per layer ("layers.{i}.*").
         self.layers = nn.ModuleList([TransformerLayer(config) for _ in range(config.num_layers)])
 
         self.norm = RMSNorm(config.dim_model, eps=1e-6)
@@ -300,41 +372,110 @@ class TransformerModel(nn.Module):
         for p in self.parameters():
             if p.dim() > 1:
                 nn.init.xavier_normal_(p)
-        
+
         nn.init.xavier_uniform_(self.output_projection.weight)
         if self.output_projection.bias is not None:
             nn.init.zeros_(self.output_projection.bias)
-        
-    def forward(self, x, freqs_cis=None, attention_mask=None):
-        # x: (B, T, F) hourly window, or a list whose first element is that tensor (legacy
-        # [hourly, daily] input; anything after the first element is ignored).
+        # additive context embeddings start small so they do not swamp the feature embedding
+        tables = [self.symbol_embedding] if self.symbol_embedding is not None else []
+        if self.use_time_features:
+            tables += [self.session_embedding, self.weekday_embedding]
+            nn.init.normal_(self.gap_proj.weight, std=0.02)
+            nn.init.zeros_(self.gap_proj.bias)
+        for emb in tables:
+            nn.init.normal_(emb.weight, std=0.02)
+
+    def embed(self, x, symbol_ids=None, calendar=None):
+        """(B, T, F) bars -> (B, T', D) tokens, T' = T / patch_len (before dropout / layers)."""
+        b, t, f = x.shape
+        if self.patch_len == 1:
+            h = self.conv1d(x)
+        else:
+            if t % self.patch_len:
+                raise ValueError(f"window length {t} is not a multiple of patch_len={self.patch_len}")
+            h = self.patch_proj(x.reshape(b, t // self.patch_len, self.patch_len * f))
+            if calendar is not None:
+                calendar = calendar[:, self.patch_len - 1::self.patch_len]  # patch-end bar
+        if self.symbol_embedding is not None:
+            if symbol_ids is None:
+                ids = torch.zeros(b, dtype=torch.long, device=x.device)
+            else:
+                ids = symbol_ids.to(device=x.device, dtype=torch.long).reshape(b)
+                # ids outside this model's vocab (e.g. model built before the vocab) -> UNK
+                ids = torch.where((ids >= 0) & (ids < self.num_symbols), ids, torch.zeros_like(ids))
+            if self.training and self.symbol_dropout > 0:
+                drop = torch.rand(b, device=x.device) < self.symbol_dropout
+                ids = ids.masked_fill(drop, 0)
+            h = h + self.symbol_embedding(ids)[:, None, :]
+        if self.use_time_features:
+            if calendar is None:  # synthetic batches without timestamps: slot 0, Monday, no gap
+                calendar = torch.zeros(b, h.shape[1], CALENDAR_DIM, device=x.device, dtype=h.dtype)
+            calendar = calendar.to(device=x.device)
+            session = calendar[..., 0].long().clamp(0, NUM_SESSION_SLOTS - 1)
+            weekday = calendar[..., 1].long().clamp(0, NUM_WEEKDAYS - 1)
+            gap = calendar[..., 2:3].to(h.dtype)
+            h = h + self.session_embedding(session) + self.weekday_embedding(weekday) + self.gap_proj(gap)
+        return h
+
+    def forward(self, x, freqs_cis=None, attention_mask=None, symbol_ids=None, calendar=None,
+                all_positions=False):
+        """``x``: (B, T, F) window, or a list whose first element is that tensor (legacy
+        [hourly, daily] input; anything after the first element is ignored).
+        ``symbol_ids``: (B,) vocab ids (None = UNK). ``calendar``: (B, T, 3) from
+        ``preprocessing.calendar_features`` (None = zeros).
+        Returns ``(price (B, K), signal (B, 3), change (B,))`` for the last position, or with
+        ``all_positions=True`` ``(B, T', K), (B, T', 3), (B, T')`` for every token.
+        """
         if isinstance(x, (list, tuple)):
             x = x[0]
         if freqs_cis is None:
             freqs_cis = precompute_freqs_cis(self.max_len, self.dim_head, device=x.device)
 
-        x = self.conv1d(x)
-
+        x = self.embed(x, symbol_ids=symbol_ids, calendar=calendar)
         x = self.embedding_dropout(x)
 
         for layer in self.layers:
             x = layer(x, freqs_cis=freqs_cis, mask=attention_mask)
 
         x = self.norm(x)
-        last_hidden = x[:, -1, :]            # (B, D)
+        h = x if all_positions else x[:, -1, :]  # (B, T', D) or (B, D)
         # Plain linear heads (no exp / clamp): outputs live in normalized log-return space.
         # Use Preprocessor.denormalize_price / denormalize_change and exp() for price ratios.
-        predicted_prices = self.output_projection(last_hidden)  # (B, K)
-
-        predicted_signals = self.output_signal(last_hidden)
-
-        predicted_changes = self.output_change(last_hidden).squeeze(-1)  # (B,)
+        predicted_prices = self.output_projection(h)
+        predicted_signals = self.output_signal(h)
+        predicted_changes = self.output_change(h).squeeze(-1)
 
         if self.debug_checks:  # off by default: each check is a host-device sync
             for name, t in (("price", predicted_prices), ("signal", predicted_signals), ("change", predicted_changes)):
                 assert torch.isfinite(t).all(), f"non-finite {name} head output"
 
         return predicted_prices, predicted_signals, predicted_changes
+
+
+_ACCEPTS_CONTEXT = {}
+
+
+def model_context_kwargs(model, batch, device):
+    """Extra forward kwargs (``symbol_ids``, ``calendar``) found in ``batch``.
+
+    Passed only to models whose ``forward`` accepts them (test doubles with the old
+    ``forward(x, freqs_cis, attention_mask)`` signature keep working).
+    """
+    import inspect
+
+    key = type(model)
+    if key not in _ACCEPTS_CONTEXT:
+        params = inspect.signature(model.forward).parameters
+        var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
+        _ACCEPTS_CONTEXT[key] = {n for n in ("symbol_ids", "calendar") if var_kw or n in params}
+    accepted = _ACCEPTS_CONTEXT[key]
+    kwargs = {}
+    if "symbol_ids" in accepted and batch.get("symbol") is not None:
+        kwargs["symbol_ids"] = batch["symbol"].to(device, non_blocking=True)
+    if "calendar" in accepted and batch.get("calendar") is not None:
+        kwargs["calendar"] = batch["calendar"].to(device, dtype=torch.float32, non_blocking=True)
+    return kwargs
+
 
 def create_attention_mask(input, pad_token_id=0):
     B, T, D = input.shape
@@ -360,7 +501,9 @@ class FocalLoss(nn.Module):
         self.gamma = float(gamma)
         self.reduction = reduction
 
-    def forward(self, input, target):
+    def forward(self, input, target, sample_weight=None):
+        """``sample_weight``: optional (N,) non-negative weights (0 = masked out); the result
+        is then ``sum(w * loss) / sum(w)`` (equals the plain mean for all-ones weights)."""
         ce_loss = F.cross_entropy(input, target, reduction='none')
         pt = torch.exp(-ce_loss)
         focal_loss = ((1 - pt) ** self.gamma) * ce_loss
@@ -369,6 +512,9 @@ class FocalLoss(nn.Module):
             alpha = torch.as_tensor(self.alpha, dtype=focal_loss.dtype, device=focal_loss.device)
             focal_loss = alpha[target] * focal_loss
 
+        if sample_weight is not None:
+            sample_weight = sample_weight.to(focal_loss.dtype)
+            return (focal_loss * sample_weight).sum() / sample_weight.sum().clamp_min(1e-12)
         if self.reduction == 'mean':
             return focal_loss.mean()
         elif self.reduction == 'sum':

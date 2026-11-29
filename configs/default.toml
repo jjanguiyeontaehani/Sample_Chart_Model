@@ -17,6 +17,12 @@ dropout = 0.2              # embedding + residual 경로 dropout
 attention_dropout = 0.0    # attention 확률(B×H×T×T) dropout. CPU에서 matmul보다 비싸서 기본 0
 input_feature_variants = 1 # 입력 feature 묶음 수(현재 1만 사용: max_len = window_size * 이 값)
 pad_token_id = 0.0         # padding 값(attention mask 계산용, 현재 학습에서는 mask를 쓰지 않음)
+# attention 은 항상 causal(위치 t는 t 이하 봉만 봄). 입력 embedding 도 왼쪽 padding 만 하는 causal Conv1d(k=3).
+patch_len = 1              # >1 이면 patch_len 봉을 한 token 으로 묶음(마지막 patch 가 결정 봉에서 끝남). window_size 의 약수
+use_symbol_embedding = true # symbol(ticker) embedding. vocab 은 train split 에서 만들어 checkpoint 에 저장, 모르는 symbol 은 UNK(0)
+# symbol_vocab = ["AAPL", "QQQ"]  # 보통 비워 둔다: 학습이 train split 에서 채운다
+symbol_dropout = 0.1       # 학습 중 이 확률로 symbol id 를 UNK 로 바꿈(UNK embedding 도 학습되게)
+use_time_features = true   # 세션 내 봉 순번 + 요일 embedding + log1p(이전 봉과의 시간 간격, 시간 단위)
 
 # ---- 학습 ----
 batch_size = 64
@@ -37,6 +43,11 @@ device = "cuda"            # 코드 기본값은 cuda 사용 가능 시 cuda, �
 amp = "auto"               # "auto"= CUDA(bf16 지원)에서만 bf16 autocast, CPU는 끔 | "bf16" | "off"
 debug_checks = false       # true 면 forward마다 출력 NaN/Inf 검사(GPU 동기화 발생, 디버그용)
 loss_weights = [1.0, 1.0, 1.0]   # [price, signal, change] loss 가중치. epoch마다 task별 loss가 출력/기록된다
+# dense loss: 학습 때 window 의 모든 위치 t 에서 세 head 를 학습(target t→t+k 가 split 안에 있을 때만, 아니면 mask).
+# val 목표(early stopping)·평가·predict 는 마지막 위치만 쓴다. 그래서 train loss 와 val loss 는 직접 비교하지 않는다.
+dense_loss = true
+min_context = 16           # dense loss 에서 window 내 봉 위치가 이 값보다 작은 위치는 제외(마지막 위치는 항상 포함)
+dense_weighting = "uniform" # "uniform" | "linear"(뒤 위치일수록 가중치 ∝ 위치+1)
 # 신호 head 클래스 불균형 보정은 한 가지만 쓴다: 기본은 가중 CE(focal_gamma=0) + train split의 sqrt 역빈도 가중치.
 class_weight_mode = "sqrt_inv_freq"  # "sqrt_inv_freq" | "inv_freq" | "none"
 focal_gamma = 0.0                    # >0 이면 focal loss. 가중치와 같이 쓰면 이중 보정이 된다
