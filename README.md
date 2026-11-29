@@ -67,6 +67,9 @@ evaluate_model: persistence/drift baseline 대비 skill, 방향 정확도, 3-cla
 | `configs/default.toml` | 모든 설정 필드의 기본값과 설명 |
 | `parse_chart.ipynb` | CSV 생성 notebook(아래 참고) |
 | `data/fetch_alpaca.py` | Alpaca 시간봉 수집기(2016~현재, 아래 'Alpaca 시간봉 수집') |
+| `data/exog.py` | exogenous 특징(시장 ETF, 전일 VIX, FOMC/CPI/실적일) 수집·생성 |
+| `scripts/vol_exp.py`, `scripts/vol_report.py`, `scripts/run_vol_final.sh` | 변동성/레짐/방향 실험(walk-forward)과 집계 |
+| `scripts/baselines.py` | 방향 신호용 비신경망 baseline |
 | `tests/` | pytest 스위트(합성 데이터, CPU) |
 | `scripts/test.ps1`, `scripts/test.sh` | 테스트 실행 래퍼 |
 
@@ -167,13 +170,27 @@ python -m data.fetch_alpaca --symbols AAPL GOOGL TQQQ QQQ --start 2016-01-01 --e
 - yfinance 1h CSV는 배당 보정이 없고 받은 시점의 분할 기준이라, `all` 파일과는 배당 몫(AAPL 약 0.44%)이나 이후 분할 배수(TQQQ 2025-11 2:1 → 2배)만큼 가격이 다르다. `--adjustment split`으로 같은 기간을 받아 비교하면 봉 내용이 거의 같다(close 차이 중앙값 0%).
 - 조기 폐장일의 12:30-13:00 반봉은 Alpaca 파일에만 있다(기존 yfinance CSV에는 빠져 있음). 조기 폐장 규칙(7/3·12/24 월~목, 추수감사절 다음 날)은 모듈 안에 있고, 그 밖의 임시 단축 거래는 반영하지 않는다.
 
+## 변동성·레짐 실험과 exogenous 특징
+
+```sh
+python -m data.exog fetch --env-file PATH/.env      # ETF 1h(Alpaca) + ^VIX/^VIX9D/^VIX3M·실적일(yfinance) -> data/exog/ (git 무시)
+python scripts/vol_exp.py --task vol --feats exog --models baselines harx hgb tf --seeds 0 1 2
+python scripts/vol_report.py --strategy             # runs/vol/results.jsonl 집계
+```
+
+- 타깃: 미래 실현변동성 log√Σr²(h=1,7,14,30), 종목별 train 3분위 레짐, 방향 무관 barrier 도달, 방향.
+- baseline: persistence, EWMA, HAR-RV(+시간대, +VIX/이벤트), GARCH(1,1)(`arch`), HGB. 모델: 작은 Transformer(최근 64봉).
+- 인과성: ETF는 같은 봉(봉 종가 시점에 알려짐), 일별 VIX는 **하루 지연**(D일 봉은 D-1 종가), FOMC·CPI는 미리 공지된 날짜(코드에 목록과 출처), 실적일은 yfinance(장 마감 후 발표는 다음 거래일, 남은 일수는 15거래일로 상한). `tests/test_vol_exog.py`가 미래 값을 바꿔도 과거 특징이 그대로인지 확인한다.
+- 결과는 `runs/experiments_sample.md`에 있다. 요약: 변동성은 HGB+exog가 HAR보다 h=7/30에서 MSE 13-16%, QLIKE 16-18% 좋다(3/3 fold). 변동성 타깃 포지션은 B&H 대비 Sharpe가 같고 MDD가 약 3%p 낮다. 방향은 exog를 넣어도 edge가 없다.
+- 필요 패키지(GPU venv에 설치함): `arch`, `yfinance`, `scipy`.
+
 ## 알려진 제약 / 아직 검증하지 않은 것
 
 - 기본 라벨(변동성 장벽 k=1.0)의 실제 CSV 클래스 분포(sell/hold/buy, %): AAPL 21.6/56.1/22.3, GOOGL 21.4/53.5/25.1, TQQQ 22.3/52.9/24.8, QQQ(2023-08-03~) 22.4/52.0/25.6. 고정 5%/7%에서는 AAPL hold 94.6%, GOOGL 93.0%, TQQQ 65.8%였다. 라벨 계산만 했고 학습은 하지 않았다.
 - 신호 임계값은 val 하나에서 고르므로 val이 짧으면 과적합될 수 있다. 다중 seed·walk-forward 결과의 표준편차로 확인해야 한다.
 - AMP(bf16)와 GPU 경로는 테스트하지 않았다(테스트는 CPU 전용).
 
-- **실데이터 학습·평가를 한 번도 하지 않았다.** 테스트는 합성 데이터의 동작(누수 없음, 왕복 변환, 1 step 갱신, 끝까지 도는 파이프라인)만 확인한다. 성능·과적합·backtest 수익은 미검증이다.
+- 실데이터 실험 결과는 `runs/experiments_sample.md`에 있다(방향 신호는 edge 없음, 변동성 예측은 HAR보다 나음). 테스트는 합성 데이터의 동작만 확인한다.
 - 예전 checkpoint(`.pth`, format 2)는 호환되지 않는다(RoPE 수정, layer별 가중치, 입출력 형식, causal 구조 변경). 재학습 필요.
 - dense loss·patching·symbol/달력 embedding이 실제 성능에 주는 효과는 미검증이다(합성 데이터의 동작만 확인). 하루 봉 수가 24를 넘는 데이터(예: 15분봉)는 세션 순번이 23에서 잘린다.
 - `daily_paths`는 무시한다(모델은 hourly window만 사용).
