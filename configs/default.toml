@@ -7,26 +7,44 @@
 # input_size 는 len(feature_cols) 로 자동 계산되므로 적지 않는다.
 
 # ---- 모델 구조 ----
+# 학습 window가 symbol당 약 2~7천 개라 예전 512/1024/3층(약 6.3M 파라미터) 대신 약 0.27M로 줄였다.
 window_size = 100          # 입력 window 길이(봉 수)
-dim_model = 512            # Transformer hidden 차원
-dim_ff = 1024              # feed-forward 차원
-num_layers = 3             # layer 수(layer마다 독립 가중치)
+dim_model = 128            # Transformer hidden 차원
+dim_ff = 256               # feed-forward 차원
+num_layers = 2             # layer 수(layer마다 독립 가중치)
 num_heads = 4              # attention head 수(dim_model 이 나누어떨어져야 함)
-dropout = 0.15
+dropout = 0.2              # embedding + residual 경로 dropout
+attention_dropout = 0.0    # attention 확률(B×H×T×T) dropout. CPU에서 matmul보다 비싸서 기본 0
 input_feature_variants = 1 # 입력 feature 묶음 수(현재 1만 사용: max_len = window_size * 이 값)
-pad_token_id = 0.0         # padding 값(attention mask 계산용)
+pad_token_id = 0.0         # padding 값(attention mask 계산용, 현재 학습에서는 mask를 쓰지 않음)
 
 # ---- 학습 ----
 batch_size = 64
-epoch = 200                # 전체 epoch 수. 빠른 확인은 --set epoch=1 로 덮어쓴다
-learning_rate = 0.002
-min_learning_rate = 1e-10  # ReduceLROnPlateau 하한
+epoch = 100                # 최대 epoch 수. early stopping이 보통 먼저 끝낸다. 빠른 확인은 --set epoch=1
+learning_rate = 3e-4       # AdamW 최대 lr
+min_learning_rate = 1e-5   # cosine 하한 / plateau 의 min_lr
+weight_decay = 0.05        # AdamW weight decay(행렬·conv kernel에만, bias/norm 에는 0)
+lr_schedule = "cosine"     # "cosine"(선형 warmup + step 단위 cosine) | "plateau"(val 목표로 ReduceLROnPlateau) | "constant"
+warmup_ratio = 0.05        # 전체 예정 step(epoch × batch 수) 중 warmup 비율
+grad_clip_norm = 1.0       # gradient norm clip, 0 이면 끔
+early_stopping_patience = 15   # val 목표(가중 multitask loss)가 이만큼 epoch 동안 안 좋아지면 중단, 0 이면 끔
+early_stopping_min_delta = 0.0 # 이만큼 넘게 낮아져야 개선으로 친다
 reinit_percent = 0         # 예약 필드(현재 사용 안 함)
 seed = 218                 # 0 이면 seed 고정 안 함
+num_seeds = 1              # seed, seed+1, ... 로 반복 학습 수. 2 이상이면 metrics.jsonl 에 평균±표준편차 기록
+walk_forward_folds = 1     # 확장형 walk-forward fold 수(chronological 전용). 2 이상이면 fold마다 학습
 device = "cuda"            # 코드 기본값은 cuda 사용 가능 시 cuda, 아니면 cpu. CPU에서는 "cpu"로 지정
-loss_weights = [1.0, 1.0, 1.0]   # [price, signal, change] loss 가중치
-focal_gamma = 2.0                # signal head FocalLoss gamma
-# signal_loss_weights = [1.0, 1.0, 1.0]  # [sell, hold, buy] class weight. 생략하면 train split 역빈도
+amp = "auto"               # "auto"= CUDA(bf16 지원)에서만 bf16 autocast, CPU는 끔 | "bf16" | "off"
+debug_checks = false       # true 면 forward마다 출력 NaN/Inf 검사(GPU 동기화 발생, 디버그용)
+loss_weights = [1.0, 1.0, 1.0]   # [price, signal, change] loss 가중치. epoch마다 task별 loss가 출력/기록된다
+# 신호 head 클래스 불균형 보정은 한 가지만 쓴다: 기본은 가중 CE(focal_gamma=0) + train split의 sqrt 역빈도 가중치.
+class_weight_mode = "sqrt_inv_freq"  # "sqrt_inv_freq" | "inv_freq" | "none"
+focal_gamma = 0.0                    # >0 이면 focal loss. 가중치와 같이 쓰면 이중 보정이 된다
+# signal_loss_weights = [1.0, 1.0, 1.0]  # [sell, hold, buy] 직접 지정, 주면 class_weight_mode 보다 우선
+
+# ---- 신호 → 포지션 ----
+signal_threshold_mode = "val_f1"   # "val_f1"(val macro F1 최대) | "val_return"(val backtest 순수익 최대) | "none"
+# signal_thresholds = [0.5, 0.5]   # [sell, buy] 확률 임계값. 학습이 val에서 골라 checkpoint config에 저장. 없으면 argmax
 
 # ---- feature / 전처리 ----
 feature_cols = [           # 쓸 수 있는 이름: preprocessing.AVAILABLE_FEATURES
@@ -44,8 +62,12 @@ feature_clip = 10.0        # 스케일된 feature를 ±이 값(σ)으로 자름,
 future_offset = [1, 3, 7, 14, 30]  # 예측 horizon(봉). 증가 순서 양의 정수
 normalize_targets = true   # log return target을 train std로 나눔
 recompute_labels = true    # CSV의 labels/tb_return 무시하고 close에서 triple-barrier 재계산
-tb_profit_take = 0.05      # triple-barrier 익절 비율
-tb_stop_loss = 0.07        # triple-barrier 손절 비율
+barrier_mode = "volatility" # "volatility": 익절/손절 = k × σ_t × √barrier_horizon | "fixed": 아래 고정 비율
+tb_vol_k_pt = 1.0          # volatility 모드 익절 배수 k
+tb_vol_k_sl = 1.0          # volatility 모드 손절 배수 k
+tb_vol_window = 50         # σ_t: t 봉까지(포함) 과거 log return의 rolling 표준편차 창
+tb_profit_take = 0.05      # fixed 모드 익절 비율
+tb_stop_loss = 0.07        # fixed 모드 손절 비율
 barrier_horizon = 15       # triple-barrier 최대 보유 봉 수(purge 간격에도 포함)
 
 # ---- split ----

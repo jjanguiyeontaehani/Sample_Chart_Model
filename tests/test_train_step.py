@@ -13,10 +13,9 @@ def make_batches(config, n_batches=3, batch_size=4):
         items = [
             (
                 torch.rand(config.window_size, config.input_size) + 0.5,
-                torch.empty(0, config.input_size),
                 torch.randn(n_out),  # normalized log-return targets
-                torch.tensor([signals_cycle[(b * batch_size + k) % 3]], dtype=torch.float32),
-                torch.randn(1),
+                torch.tensor(signals_cycle[(b * batch_size + k) % 3], dtype=torch.float32),
+                torch.randn(()),
             )
             for k in range(batch_size)
         ]

@@ -12,7 +12,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.optim.optimizer import register_optimizer_step_post_hook
-from torch.utils.data import RandomSampler, SequentialSampler
 
 import evaluate
 import predict
@@ -60,7 +59,7 @@ def _cfg(**kw):
         window_size=12, future_offset=[1, 3, 7], barrier_horizon=5, embargo_bars=0,
         batch_size=8, dim_model=16, dim_ff=32, num_layers=1, num_heads=2, dropout=0.0,
         epoch=1, device="cpu", split_ratios=(0.6, 0.2, 0.2), metrics_log_path=None,
-        tb_profit_take=0.01, tb_stop_loss=0.01,
+        tb_profit_take=0.01, tb_stop_loss=0.01, barrier_mode="fixed",
     )
     base.update(kw)
     return ModelConfig(**base)
@@ -223,7 +222,7 @@ def test_class_weights_from_train_split_only(tmp_path):
     labels[200:] = -1  # val/test region (raw rows >= 199): all sell
     path = tmp_path / "CW.csv"
     _write_csv(path, close, labels=labels, tb_return=np.full(n, 1.01))
-    cfg = _cfg(recompute_labels=False)
+    cfg = _cfg(recompute_labels=False, class_weight_mode="inv_freq")
     tr_dl, _, _ = _loaders(tmp_path, cfg, [path])
     prep = train.resolve_preprocessor(tr_dl)
     y = tr_dl.dataset.signal_targets
@@ -232,6 +231,12 @@ def test_class_weights_from_train_split_only(tmp_path):
     assert prep.signal_class_weights[0] == 0.0  # sell absent from train
     assert prep.signal_class_weights[1] == pytest.approx(len(y) / (3 * n_hold))
     assert prep.signal_class_weights[2] == pytest.approx(len(y) / (3 * n_buy))
+    # default sqrt inverse frequency: w_c ~ 1/sqrt(n_c), sample-weighted mean weight = 1
+    prep_sqrt = train.resolve_preprocessor(_loaders(tmp_path, _cfg(recompute_labels=False), [path])[0])
+    w = prep_sqrt.signal_class_weights
+    assert w[0] == 0.0
+    assert w[1] / w[2] == pytest.approx(np.sqrt(n_buy / n_hold))
+    assert (n_hold * w[1] + n_buy * w[2]) / len(y) == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -248,7 +253,7 @@ def test_target_log_return_round_trip(tmp_path):
     ds = tr_dl.dataset
     prep = ds.preprocessor
     for idx in (0, len(ds) // 2, len(ds) - 1):
-        _, _, y_price, _, y_change, close_win = ds[idx]
+        _, y_price, _, y_change, close_win = ds[idx]
         t = int(ds.decision_bars[idx])
         raw_t = t + ds.bar_offset
         ratio = np.exp(prep.denormalize_price(y_price.numpy().astype(np.float64)))
@@ -350,9 +355,7 @@ def test_tiny_training_step_with_shuffled_train_loader(tmp_path):
     _write_csv(path, _random_walk(300, seed=10, vol=0.02))
     cfg = _cfg(checkpoint_path=str(tmp_path / "out" / "model.pt"))
     tr_dl, va_dl, te_dl = _loaders(tmp_path, cfg, [path])
-    assert isinstance(tr_dl.sampler, RandomSampler)
-    assert isinstance(va_dl.sampler, SequentialSampler)
-    assert isinstance(te_dl.sampler, SequentialSampler)
+    assert tr_dl.shuffle and not va_dl.shuffle and not te_dl.shuffle
 
     model = TransformerModel(cfg)
     before = {n: p.detach().clone() for n, p in model.named_parameters()}

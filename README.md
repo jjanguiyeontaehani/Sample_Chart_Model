@@ -6,7 +6,7 @@
 - **signal head**: triple-barrier 라벨 3-class(−1 매도 / 0 보유 / 1 매수)
 - **change head**: triple-barrier 결과 수익률 `log(tb_return)`
 
-> **상태**: P0~P4 수정(RoPE, 시간순 split, stationary feature, train-only scaler, log-return target, 평가 체계) 이후 **실데이터 학습은 한 번도 하지 않았다.** 아래 "알려진 제약" 참고.
+> **상태**: P0~P5 수정과 2차 개선(best checkpoint·early stopping, 작은 모델, warmup+cosine, 변동성 장벽 라벨, val 임계값 신호, 다중 seed·walk-forward, SDPA·device loader) 이후에도 **실데이터 학습은 한 번도 하지 않았다.** 아래 "알려진 제약" 참고.
 
 ## 데이터 흐름
 
@@ -16,18 +16,20 @@ data/*.csv (Date, open, high, low, close, volume [+ 예전 지표 열, 무시])
    ▼
 원시 OHLCV ──► 과거 봉만으로 지표 재계산 ──► stationary feature 변환 ──► warm-up 행 삭제(채우지 않음)
    │                                                       (preprocessing.prepare_series)
-   │ labels.triple_barrier_labels(close)  → signal / tb_return target (recompute_labels=True)
+   │ labels.triple_barrier_labels(close, 변동성 장벽)  → signal / tb_return target (recompute_labels=True)
    ▼
 시간순 split: train | purge/embargo | val | purge/embargo | test      (evaluate.compute_chronological_splits)
    │
    ├─ train 행만으로 Preprocessor.fit: feature mean/std, offset별 target std, 클래스 가중치
    ▼
-Dataset/DataLoader (train만 shuffle) ──► TransformerModel ──► loss(MSE + Focal + MSE) ──► train_model
+DeviceWindowLoader (데이터를 device에 한 번 올리고 index로 window gather, train만 shuffle)
+   ▼
+TransformerModel ──► loss(MSE + 가중 CE + MSE) ──► train_model (epoch마다 val 목표 loss → best 가중치 / early stopping)
    │                                                                     │
-   │                                                          save_checkpoint (weights+config+Preprocessor)
+   │                             best 가중치로: val에서 신호 임계값 선택 → val·test 평가 각 1회 → save_checkpoint
    ▼                                                                     ▼
 evaluate_model: persistence/drift baseline 대비 skill, 방향 정확도, 3-class 지표, 거래비용 backtest
-   └─► runs/metrics.jsonl (한 줄 = 한 번의 평가)          predict.py: 마지막 window 예측
+   └─► runs/metrics.jsonl (한 줄 = 한 번의 평가, 다중 run이면 평균±표준편차 record 추가)   predict.py: 마지막 window 예측
 ```
 
 세부 규칙(요약):
@@ -35,7 +37,9 @@ evaluate_model: persistence/drift baseline 대비 skill, 방향 정확도, 3-cla
 - feature는 가격 수준에 의존하지 않는 비율/수익률이다. 이름 목록은 `preprocessing.AVAILABLE_FEATURES`, 기본값은 `configs/default.toml`의 `feature_cols`.
 - 정규화 통계는 **train split만** 사용한다. val/test 통계는 쓰지 않는다. 스케일러는 symbol 공통(global)이다.
 - price target은 offset별 train std로 나눈 log return(평균은 빼지 않음 → 0 = persistence). 출력은 clamp 없는 linear.
-- signal loss는 FocalLoss(γ=2), 클래스 가중치는 train 역빈도(`signal_loss_weights=None`).
+- triple-barrier 장벽 기본값은 변동성 배수: 익절/손절 = `k × σ_t × √barrier_horizon`(k=`tb_vol_k_pt`/`tb_vol_k_sl`=1.0). σ_t는 t 봉까지(포함)의 과거 `tb_vol_window`(50)개 log return 표준편차라 미래 값을 쓰지 않는다. 예전 고정 비율(5%/7%)은 `barrier_mode="fixed"`.
+- 클래스 불균형 보정은 하나만 쓴다: 가중 CE(`focal_gamma=0`) + train split의 sqrt 역빈도 가중치(`class_weight_mode="sqrt_inv_freq"`). 예전처럼 역빈도 가중치와 focal γ=2를 함께 쓰면 소수 클래스를 이중으로 키운다. focal은 `focal_gamma>0`, 다른 가중치는 `class_weight_mode`/`signal_loss_weights`로 고른다.
+- 신호→포지션: argmax 대신 val split에서 고른 확률 임계값 `[t_sell, t_buy]`를 쓴다(`signal_threshold_mode="val_f1"`: val 3-class macro F1 최대, 0.20~0.95 / 0.05 간격 격자). p_buy ≥ t_buy 이고 p_buy ≥ p_sell 이면 매수, 아니고 p_sell ≥ t_sell 이면 매도, 나머지는 보유. 고른 값은 checkpoint config의 `signal_thresholds`에 저장되어 evaluate.py·predict.py가 그대로 쓴다. `"val_return"`은 val backtest 순수익 최대, `"none"`은 argmax(또는 직접 준 값).
 - 평가는 모델 출력을 `exp(z·std_k)` 가격 비율로 되돌려 persistence(비율 1) 대비 MSE/skill을 계산한다.
 
 ## 파일 구성
@@ -87,6 +91,14 @@ pwsh scripts/test.ps1 [pytest 인자]                  # 같은 일을 CUDA를 �
 
 ## 학습 (명령만; 실데이터 학습은 아직 안 돌렸다)
 
+학습 규칙(기본값은 `configs/default.toml`):
+- 모델: dim 128 / ff 256 / 2층 / head 4 / dropout 0.2(attention 확률 dropout은 0). 약 0.27M 파라미터.
+- AdamW lr 3e-4, weight decay 0.05(bias·norm 가중치는 0), 전체 예정 step의 5% 선형 warmup 후 step 단위 cosine으로 1e-5까지. grad clip 1.0. `lr_schedule="plateau"`면 val 목표 loss로 ReduceLROnPlateau.
+- epoch마다 val에서 **학습 목표와 같은 loss**(가중 multitask loss, 정규화된 log-return 공간)만 계산한다. 이 값이 가장 낮은 epoch의 가중치를 보관하고, `early_stopping_patience`(15) epoch 동안 나아지지 않으면 멈춘다. 끝나면 best 가중치로 돌아가 전체 평가 리포트를 val·test 각 1회만 출력한다(test는 한 번만 평가). checkpoint도 best 가중치다.
+- epoch마다 task별 loss(price/signal/change/total)를 train·val 각각 출력하고 TensorBoard `Loss/train_*`, `Loss/validation_*`에 기록한다. 가중치 `loss_weights`는 이 크기를 보고 조정한다.
+- `num_seeds=N`이면 seed, seed+1, …로 N번, `walk_forward_folds=K`(chronological 전용)면 확장형 fold K개마다 학습한다. fold j는 시계열 앞쪽 `1 − (K−1−j)·test_ratio` 비율만 써서 같은 split 규칙을 적용한다(train이 늘고 val/test가 뒤로 이동). run이 2개 이상이면 checkpoint·TensorBoard 경로에 `_seed<s>_fold<f>`가 붙고, `metrics.jsonl`에 `record_type="aggregate"` 줄(val, test)로 지표별 `mean/std(표본)/n/values`가 추가된다.
+- 속도: attention은 `F.scaled_dot_product_attention`, forward마다의 NaN/Inf 검사는 `debug_checks=true`일 때만, loss는 device tensor로 누적해 epoch당 한 번만 host로 옮긴다. `amp="auto"`는 CUDA(bf16 지원)에서만 bf16 autocast(CPU는 끔). 데이터는 작아서 `DeviceWindowLoader`가 feature/target을 device에 한 번 올리고 batch마다 index로 window를 gather한다(빈 daily tensor, padding, 안 쓰는 causal mask 생성 없음).
+
 ```sh
 python model/train.py --data data/AAPL_1h_2023-08-15_2025-08-14.csv data/GOOGL_1h_2023-08-15_2025-08-14.csv \
     --config configs/my_experiment.toml --set epoch=50 --device cuda
@@ -121,6 +133,10 @@ CSV 재생성: 저장소 루트에서 notebook을 열고 cell 1 값을 정한 �
 기존 `TQQQ_1h_2023-08-15_2025-08-14.csv`는 예전 notebook 버그(두 barrier가 모두 맞고 pt가 먼저일 때 `/ current_value` 누락)로 `tb_return` 8행에 원시 가격이 들어 있다. 기본 설정(`recompute_labels=True`)은 이 열을 쓰지 않아 영향이 없다. 파일 자체를 고치려면 위 방법으로 재생성한다. notebook cell 4의 점수 탐색은 `trade_count < min_trades`일 때 정의되기 전의 `score`를 참조하던 버그를 `continue`로 고쳤다.
 
 ## 알려진 제약 / 아직 검증하지 않은 것
+
+- 기본 라벨(변동성 장벽 k=1.0)의 실제 CSV 클래스 분포(sell/hold/buy, %): AAPL 21.6/56.1/22.3, GOOGL 21.4/53.5/25.1, TQQQ 22.3/52.9/24.8, QQQ(2023-08-03~) 22.4/52.0/25.6. 고정 5%/7%에서는 AAPL hold 94.6%, GOOGL 93.0%, TQQQ 65.8%였다. 라벨 계산만 했고 학습은 하지 않았다.
+- 신호 임계값은 val 하나에서 고르므로 val이 짧으면 과적합될 수 있다. 다중 seed·walk-forward 결과의 표준편차로 확인해야 한다.
+- AMP(bf16)와 GPU 경로는 테스트하지 않았다(테스트는 CPU 전용).
 
 - **실데이터 학습·평가를 한 번도 하지 않았다.** 테스트는 합성 데이터의 동작(누수 없음, 왕복 변환, 1 step 갱신, 끝까지 도는 파이프라인)만 확인한다. 성능·과적합·backtest 수익은 미검증이다.
 - 예전 checkpoint(`.pth`)는 호환되지 않는다(RoPE 수정, layer별 가중치, 입출력 형식 변경). 재학습 필요.

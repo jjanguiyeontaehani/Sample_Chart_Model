@@ -14,8 +14,8 @@ import numpy as np
 
 def triple_barrier_labels(
     close,
-    pt: float,
-    sl: float,
+    pt,
+    sl,
     horizon: int,
     mark_incomplete: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -37,6 +37,10 @@ def triple_barrier_labels(
     behaviour, integer labels).  With ``mark_incomplete=True`` rows whose outcome is not yet
     known (no barrier hit in the available bars and fewer than ``horizon`` future bars) get
     ``NaN`` label and ``NaN`` tb_return, and labels are returned as float.
+
+    ``pt`` / ``sl`` are fractions (scalars) or per-row arrays of length ``len(close)``
+    (e.g. from ``volatility_barriers``). Rows with a non-finite per-row barrier get ``NaN``
+    label / tb_return (``mark_incomplete=True`` required in that case).
     """
     close = np.asarray(close, dtype=np.float64)
     if close.ndim != 1:
@@ -58,9 +62,16 @@ def triple_barrier_labels(
         future = np.where(available, future, close[-1])
         available = np.ones_like(available)
 
+    pt = np.broadcast_to(np.asarray(pt, dtype=np.float64), (n,))
+    sl = np.broadcast_to(np.asarray(sl, dtype=np.float64), (n,))
+    undefined = ~(np.isfinite(pt) & np.isfinite(sl))
+    if undefined.any() and not mark_incomplete:
+        raise ValueError("non-finite per-row barriers need mark_incomplete=True")
+
     current = close[:, None]
-    hit_pt = available & (future >= current * (1.0 + pt))
-    hit_sl = available & (future <= current * (1.0 - sl))
+    with np.errstate(invalid="ignore"):
+        hit_pt = available & (future >= current * (1.0 + pt[:, None]))
+        hit_sl = available & (future <= current * (1.0 - sl[:, None]))
     hit_pt_any = hit_pt.any(axis=1)
     hit_sl_any = hit_sl.any(axis=1)
     first_pt = np.where(hit_pt_any, np.argmax(hit_pt, axis=1), horizon)
@@ -83,7 +94,31 @@ def triple_barrier_labels(
     if mark_incomplete:
         complete = available[:, -1]
         unknown = none_hit & ~complete
+        unknown |= undefined
         labels[unknown] = np.nan
         tb_return[unknown] = np.nan
         return labels, tb_return
     return labels.astype(np.int64), tb_return
+
+
+def volatility_barriers(close, horizon: int, window: int = 50, k_pt: float = 1.0, k_sl: float = 1.0):
+    """Per-row ``(pt, sl)`` fractions ``k * sigma_t * sqrt(horizon)``.
+
+    ``sigma_t`` is the sample std of the ``window`` log returns ``log(close[j]/close[j-1])``
+    for ``j = t-window+1 .. t``, i.e. only bars up to and including the decision bar ``t``
+    (causal; nothing after ``t`` is used). The first ``window`` rows have no estimate -> NaN.
+    """
+    close = np.asarray(close, dtype=np.float64)
+    window = int(window)
+    if window < 2:
+        raise ValueError(f"window must be >= 2, got {window}")
+    log_ret = np.full(len(close), np.nan)
+    log_ret[1:] = np.log(close[1:] / close[:-1])
+    sigma = np.full(len(close), np.nan)
+    if len(close) > window:
+        # rolling std over log_ret[t-window+1 .. t] (sliding window view, ddof=1)
+        from numpy.lib.stride_tricks import sliding_window_view
+
+        sigma[window:] = sliding_window_view(log_ret[1:], window).std(axis=1, ddof=1)
+    scale = sigma * np.sqrt(float(horizon))
+    return float(k_pt) * scale, float(k_sl) * scale

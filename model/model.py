@@ -21,14 +21,18 @@ class ModelConfig:
     input_size: int = 13  # derived: len(feature_cols)
     input_feature_variants: int = 1
     window_size: int = 100
-    dim_model: int = 512
-    dim_ff: int = 1024
-    num_layers: int = 3
+    # Sized to the data (~2-7k train windows per symbol): ~0.27M params instead of ~6.3M.
+    dim_model: int = 128
+    dim_ff: int = 256
+    num_layers: int = 2
     num_heads: int = 4
-    dropout: float = 0.15
+    dropout: float = 0.2  # embedding + residual-branch dropout
+    # Dropout on the (B, H, T, T) attention probabilities. 0 by default: on CPU it cost more
+    # than the attention matmuls (RNG over T*T per head) and residual dropout still regularizes.
+    attention_dropout: float = 0.0
     batch_size: int = 64
     reinit_percent: int = 0
-    epoch: int = 200
+    epoch: int = 100  # max epochs; early stopping usually ends training earlier
     # Prediction horizons (bars). The price head outputs one value per offset, in this order.
     future_offset: list = field(default_factory=lambda: [1, 3, 7, 14, 30])
     # Keep only the N-bar window with the largest volatility in val/test (0 = use the whole split)
@@ -42,18 +46,47 @@ class ModelConfig:
     # Triple-barrier labels (targets only). recompute_labels=True rebuilds them from close
     # via labels.py (ignores the CSV 'labels'/'tb_return' columns).
     recompute_labels: bool = True
-    tb_profit_take: float = 0.05
-    tb_stop_loss: float = 0.07
+    # "volatility": pt/sl = k * sigma_t * sqrt(barrier_horizon), sigma_t = rolling std of past
+    # log returns (tb_vol_window bars ending at t). "fixed": tb_profit_take / tb_stop_loss.
+    barrier_mode: str = "volatility"
+    tb_vol_k_pt: float = 1.0
+    tb_vol_k_sl: float = 1.0
+    tb_vol_window: int = 50
+    tb_profit_take: float = 0.05  # fixed mode only
+    tb_stop_loss: float = 0.07  # fixed mode only
     error_threshold: float = 0.02
-    learning_rate: float = 0.002
-    min_learning_rate: float = 0.0000000001
+    # Optimizer: AdamW (no weight decay on norm weights / biases), step-based schedule.
+    learning_rate: float = 3e-4
+    min_learning_rate: float = 1e-5  # cosine floor / ReduceLROnPlateau min_lr
+    weight_decay: float = 0.05
+    lr_schedule: str = "cosine"  # "cosine" (linear warmup + cosine) | "plateau" | "constant"
+    warmup_ratio: float = 0.05  # fraction of the planned optimizer steps used for linear warmup
+    grad_clip_norm: float = 1.0  # 0 disables
+    # Early stopping on the validation training objective (weighted multitask loss).
+    early_stopping_patience: int = 15  # epochs without improvement; 0 disables
+    early_stopping_min_delta: float = 0.0
     loss_weights: list = field(default_factory=lambda: [1.0, 1.0, 1.0])  # price, signal, change (all targets ~unit scale)
-    # [sell, hold, buy] class weights for the focal loss; None = inverse frequency on the train split.
-    signal_loss_weights: list = None
-    focal_gamma: float = 2.0
+    # Signal-head class imbalance: ONE mechanism by default -> class-weighted CE
+    # (focal_gamma=0) with sqrt inverse-frequency weights from the train split.
+    # class_weight_mode: "sqrt_inv_freq" | "inv_freq" | "none"; signal_loss_weights overrides it.
+    class_weight_mode: str = "sqrt_inv_freq"
+    signal_loss_weights: list = None  # explicit [sell, hold, buy] weights
+    focal_gamma: float = 0.0  # >0 turns the CE into a focal loss
+    # Signal -> position. "val_f1": pick [sell, buy] probability thresholds on the val split
+    # (macro F1); "val_return": maximize the val backtest net return; "none": keep
+    # signal_thresholds as given (None = argmax). train.py writes the chosen values here.
+    signal_threshold_mode: str = "val_f1"
+    signal_thresholds: list = None
     pad_token_id: float = 0.0
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
     seed: int = 218
+    # Repeated runs: seeds seed, seed+1, ... and expanding walk-forward folds. Each run logs
+    # val/test records; train.main also logs mean/std per metric (record_type="aggregate").
+    num_seeds: int = 1
+    walk_forward_folds: int = 1
+    # Speed / debugging
+    amp: str = "auto"  # "auto" = bf16 autocast on CUDA (if supported), off on CPU | "bf16" | "off"
+    debug_checks: bool = False  # assert finite model outputs every forward (forces a GPU sync)
     # P1 evaluation & chronological split settings
     split_mode: str = "chronological"  # "chronological" (default) or "cross_symbol"
     split_ratios: tuple = (0.7, 0.15, 0.15)  # (train, val, test) for chronological split
@@ -77,6 +110,22 @@ class ModelConfig:
         self.feature_cols = list(self.feature_cols)
         self.input_size = len(self.feature_cols)
         self.dim_head = self.dim_model // self.num_heads
+        choices = {
+            "barrier_mode": ("volatility", "fixed"),
+            "lr_schedule": ("cosine", "plateau", "constant"),
+            "class_weight_mode": ("sqrt_inv_freq", "inv_freq", "none"),
+            "signal_threshold_mode": ("val_f1", "val_return", "none"),
+            "amp": ("auto", "bf16", "off"),
+        }
+        for name, allowed in choices.items():
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"{name} must be one of {allowed}, got {getattr(self, name)!r}")
+        if self.signal_thresholds is not None:
+            self.signal_thresholds = [float(t) for t in self.signal_thresholds]
+            if len(self.signal_thresholds) != 2:
+                raise ValueError("signal_thresholds must be [sell_threshold, buy_threshold]")
+        if int(self.num_seeds) < 1 or int(self.walk_forward_folds) < 1:
+            raise ValueError("num_seeds and walk_forward_folds must be >= 1")
 
 class Conv1d(nn.Module):
     def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0):
@@ -140,38 +189,33 @@ class MultiHeadAttention(nn.Module):
         self.num_heads = config.num_heads
         self.dim_model = config.dim_model
         self.dim_head = config.dim_head
-        self.scale = self.dim_head ** -0.5
 
         self.qkv_proj = nn.Linear(config.dim_model, config.dim_model * 3)
         self.out_proj = nn.Linear(config.dim_model, config.dim_model)
-        self.dropout = nn.Dropout(config.dropout)
+        self.dropout = nn.Dropout(getattr(config, "attention_dropout", config.dropout))
 
     def forward(self, x, freqs_cis, mask=None):
+        """``mask``: optional bool tensor broadcastable to (B, H, T, T); True = masked out
+        (same convention as ``create_attention_mask``)."""
         batch_size, seq_len, _ = x.size()
-        
+
         xqkv = self.qkv_proj(x).chunk(3, dim=-1)
         xq, xk, xv = map(lambda t: t.view(batch_size, seq_len, self.num_heads, self.dim_head).transpose(1, 2), xqkv)
 
         q = apply_rotary_emb(xq, freqs_cis)
         k = apply_rotary_emb(xk, freqs_cis)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
-
-        if mask is not None:
-            scores = scores.masked_fill(mask, float('-inf'))
-
-        scores = F.softmax(scores, dim=-1)
-
-        assert not torch.isnan(scores).any(), "scores has NaN"
-        assert not torch.isinf(scores).any(), "scores has Inf"
-
-        scores = self.dropout(scores)
-        
-        out = torch.matmul(scores, xv)
+        # SDPA: scale defaults to dim_head ** -0.5; a bool attn_mask means True = attend,
+        # hence the inversion. Dropout is applied to the attention probabilities as before.
+        out = F.scaled_dot_product_attention(
+            q, k, xv,
+            attn_mask=None if mask is None else ~mask,
+            dropout_p=self.dropout.p if self.training else 0.0,
+        )
         out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, self.dim_model)
-        
+
         return self.out_proj(out)
-    
+
 # class MultiLayerPerceptron(nn.Module):
 #     def __init__(self, config):
 #         super().__init__()
@@ -232,6 +276,7 @@ class TransformerModel(nn.Module):
         self.dim_head = config.dim_head
         self.input_size = config.input_size
         self.layer_count = config.num_layers
+        self.debug_checks = bool(getattr(config, "debug_checks", False))
 
         self.conv1d = Conv1d(config.input_size, config.dim_model, kernel_size=3, padding=1)
         self.embedding_dropout = nn.Dropout(config.dropout)
@@ -261,10 +306,14 @@ class TransformerModel(nn.Module):
             nn.init.zeros_(self.output_projection.bias)
         
     def forward(self, x, freqs_cis=None, attention_mask=None):
+        # x: (B, T, F) hourly window, or a list whose first element is that tensor (legacy
+        # [hourly, daily] input; anything after the first element is ignored).
+        if isinstance(x, (list, tuple)):
+            x = x[0]
         if freqs_cis is None:
-            freqs_cis = precompute_freqs_cis(self.max_len, self.dim_head, device=x[0].device)
+            freqs_cis = precompute_freqs_cis(self.max_len, self.dim_head, device=x.device)
 
-        x = self.conv1d(x[0])
+        x = self.conv1d(x)
 
         x = self.embedding_dropout(x)
 
@@ -280,6 +329,10 @@ class TransformerModel(nn.Module):
         predicted_signals = self.output_signal(last_hidden)
 
         predicted_changes = self.output_change(last_hidden).squeeze(-1)  # (B,)
+
+        if self.debug_checks:  # off by default: each check is a host-device sync
+            for name, t in (("price", predicted_prices), ("signal", predicted_signals), ("change", predicted_changes)):
+                assert torch.isfinite(t).all(), f"non-finite {name} head output"
 
         return predicted_prices, predicted_signals, predicted_changes
 

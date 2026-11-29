@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Sequence
 import numpy as np
 import pandas as pd
 
-from labels import triple_barrier_labels
+from labels import triple_barrier_labels, volatility_barriers
 
 PREPROCESSOR_VERSION = 1
 
@@ -176,6 +176,41 @@ class SeriesData:
         )
 
 
+def barrier_fractions(close: np.ndarray, config: Any):
+    """Triple-barrier ``(pt, sl)`` for ``config.barrier_mode`` (scalars or per-row arrays)."""
+    mode = getattr(config, "barrier_mode", "fixed")
+    if mode == "fixed":
+        return float(config.tb_profit_take), float(config.tb_stop_loss)
+    if mode == "volatility":
+        return volatility_barriers(
+            close,
+            horizon=config.barrier_horizon,
+            window=getattr(config, "tb_vol_window", 50),
+            k_pt=getattr(config, "tb_vol_k_pt", 1.0),
+            k_sl=getattr(config, "tb_vol_k_sl", 1.0),
+        )
+    raise ValueError(f"unknown barrier_mode {mode!r}")
+
+
+def class_weights_from_labels(labels: np.ndarray, mode: str = "sqrt_inv_freq") -> List[float]:
+    """[sell, hold, buy] weights from label counts; absent classes get 0.
+
+    ``inv_freq``: n / (3 * n_c). ``sqrt_inv_freq``: proportional to 1/sqrt(n_c). Both are
+    normalized so the sample-weighted mean weight over ``labels`` is 1. ``none``: all 1.
+    """
+    if mode == "none":
+        return [1.0, 1.0, 1.0]
+    lab = np.asarray(labels).astype(np.int64)
+    counts = np.array([np.sum(lab == c) for c in (-1, 0, 1)], dtype=np.float64)
+    n = counts.sum()
+    if mode == "inv_freq":
+        return [float(n / (3.0 * c)) if c > 0 else 0.0 for c in counts]
+    if mode == "sqrt_inv_freq":
+        norm = n / np.sum(np.sqrt(counts))  # sum_c n_c * w_c == n
+        return [float(norm / np.sqrt(c)) if c > 0 else 0.0 for c in counts]
+    raise ValueError(f"unknown class_weight_mode {mode!r}")
+
+
 def prepare_series(df: pd.DataFrame, config: Any, symbol: str = "symbol") -> SeriesData:
     """Shared train/evaluate/predict preprocessing for one symbol (see module docstring)."""
     if not df["Date"].is_monotonic_increasing:
@@ -186,12 +221,9 @@ def prepare_series(df: pd.DataFrame, config: Any, symbol: str = "symbol") -> Ser
         raise ValueError(f"{symbol}: close must be strictly positive")
 
     if getattr(config, "recompute_labels", True):
+        pt, sl = barrier_fractions(close, config)
         labels, tb_ratio = triple_barrier_labels(
-            close,
-            pt=config.tb_profit_take,
-            sl=config.tb_stop_loss,
-            horizon=config.barrier_horizon,
-            mark_incomplete=True,
+            close, pt=pt, sl=sl, horizon=config.barrier_horizon, mark_incomplete=True,
         )
     else:
         if "labels" not in df or "tb_return" not in df:
@@ -318,10 +350,7 @@ class Preprocessor:
             if len(class_w) != 3:
                 raise ValueError("signal_loss_weights must have 3 entries [sell, hold, buy]")
         else:
-            counts = np.array([np.sum(lab_arr == c) for c in (-1, 0, 1)], dtype=np.float64)
-            n = counts.sum()
-            # inverse frequency, normalized so that the sample-weighted mean weight is 1
-            class_w = [float(n / (3.0 * c)) if c > 0 else 0.0 for c in counts]
+            class_w = class_weights_from_labels(lab_arr, getattr(config, "class_weight_mode", "inv_freq"))
 
         return cls(
             feature_cols=list(config.feature_cols),

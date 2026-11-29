@@ -688,6 +688,113 @@ def _extract_symbol_segments(dataloader: Any, total_samples: int) -> Optional[Li
     return segments
 
 
+def apply_signal_thresholds(probs: np.ndarray, thresholds: Optional[Sequence[float]] = None) -> np.ndarray:
+    """Map softmax probs ``(N, 3)`` [sell, hold, buy] to signals in {-1, 0, 1}.
+
+    ``thresholds=None``: argmax. ``[t_sell, t_buy]``: buy if ``p_buy >= t_buy`` and
+    ``p_buy >= p_sell``; else sell if ``p_sell >= t_sell``; else hold.
+    """
+    probs = np.asarray(probs, dtype=np.float64).reshape(-1, 3)
+    if thresholds is None:
+        return np.argmax(probs, axis=1).astype(np.int64) - 1
+    t_sell, t_buy = (float(t) for t in thresholds)
+    p_sell, p_buy = probs[:, 0], probs[:, 2]
+    buy = (p_buy >= t_buy) & (p_buy >= p_sell)
+    sell = ~buy & (p_sell >= t_sell)
+    out = np.zeros(len(probs), dtype=np.int64)
+    out[buy] = 1
+    out[sell] = -1
+    return out
+
+
+def _macro_f1_3(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Macro F1 over labels (-1, 0, 1) (same as sklearn with zero_division=0), numpy only."""
+    f1s = []
+    for c in (-1, 0, 1):
+        tp = float(np.sum((y_pred == c) & (y_true == c)))
+        fp = float(np.sum((y_pred == c) & (y_true != c)))
+        fn = float(np.sum((y_pred != c) & (y_true == c)))
+        denom = 2 * tp + fp + fn
+        f1s.append(2 * tp / denom if denom > 0 else 0.0)
+    return float(np.mean(f1s))
+
+
+def _backtest_over_segments(
+    last_closes: np.ndarray,
+    signals: np.ndarray,
+    segments: Optional[List[Tuple[str, int, int]]],
+    transaction_cost: float,
+) -> Dict[str, Any]:
+    """Backtest per symbol segment (equal-weight mean) or over the whole sequence."""
+    if segments is not None and len(segments) > 1:
+        per_symbol_bt: Dict[str, Dict[str, Any]] = {}
+        for sym, start, end in segments:
+            per_symbol_bt[sym] = compute_backtest_metrics(
+                close=last_closes[start:end],
+                signals=signals[start:end],
+                transaction_cost=transaction_cost,
+            )
+        bt_vals = list(per_symbol_bt.values())
+        return {
+            "strategy_return": float(np.mean([b["strategy_return"] for b in bt_vals])),
+            "buy_and_hold_return": float(np.mean([b["buy_and_hold_return"] for b in bt_vals])),
+            "buy_and_hold_gross_return": float(
+                np.mean([b["buy_and_hold_gross_return"] for b in bt_vals])
+            ),
+            "excess_return_vs_buy_and_hold": float(
+                np.mean([b["excess_return_vs_buy_and_hold"] for b in bt_vals])
+            ),
+            "num_trades": int(sum(b["num_trades"] for b in bt_vals)),
+            "transaction_cost": transaction_cost,
+            "n_bars": int(len(signals)),
+            "aggregation": "equal_weight_mean_across_symbols",
+            "per_symbol": per_symbol_bt,
+        }
+    return compute_backtest_metrics(close=last_closes, signals=signals, transaction_cost=transaction_cost)
+
+
+SIGNAL_THRESHOLD_GRID = tuple(round(float(t), 2) for t in np.arange(0.20, 0.951, 0.05))
+
+
+def select_signal_thresholds(
+    eval_result: Dict[str, Any],
+    mode: str = "val_f1",
+    transaction_cost: float = 0.0005,
+    grid: Sequence[float] = SIGNAL_THRESHOLD_GRID,
+) -> Dict[str, Any]:
+    """Pick ``[t_sell, t_buy]`` on a (validation) ``evaluate_model`` result.
+
+    ``val_f1`` maximizes 3-class macro F1; ``val_return`` maximizes the backtest net return
+    (after ``transaction_cost``). Ties -> higher thresholds (fewer trades). Returns
+    ``{"thresholds", "score", "argmax_score", "mode"}``.
+    """
+    probs = eval_result["_signal_probs"]
+    y_true = eval_result["_true_signals"]
+    last_closes = eval_result["_last_closes"]
+    segments = eval_result.get("_segments")
+
+    def score(sig: np.ndarray) -> float:
+        if mode == "val_f1":
+            return _macro_f1_3(y_true, sig)
+        if mode == "val_return":
+            return float(_backtest_over_segments(last_closes, sig, segments, transaction_cost)["strategy_return"])
+        raise ValueError(f"unknown signal_threshold_mode {mode!r}")
+
+    best_key, best = None, None
+    for t_sell in grid:
+        for t_buy in grid:
+            sc = score(apply_signal_thresholds(probs, (t_sell, t_buy)))
+            key = (sc, t_sell + t_buy, t_buy)
+            if best_key is None or key > best_key:
+                best_key, best = key, [float(t_sell), float(t_buy)]
+    return {
+        "mode": mode,
+        "thresholds": best,
+        "score": float(best_key[0]),
+        "argmax_score": score(apply_signal_thresholds(probs, None)),
+    }
+
+
 def evaluate_model(
     model: torch.nn.Module,
     dataloader: Any,
@@ -697,8 +804,12 @@ def evaluate_model(
     train_mean_returns: Optional[np.ndarray] = None,
     print_report: bool = True,
     preprocessor: Optional[Preprocessor] = None,
+    signal_thresholds: Any = "config",
 ) -> Dict[str, Any]:
     """Run full evaluation of ``model`` on ``dataloader``.
+
+    Signals for classification / backtest come from ``apply_signal_thresholds`` with
+    ``signal_thresholds`` (default: ``config.signal_thresholds``; ``None`` = argmax).
 
     Computes loss, per-offset & aggregate regression metrics vs persistence & drift
     baselines, directional accuracy vs always-up & majority-class baselines, full
@@ -727,7 +838,7 @@ def evaluate_model(
 
     pred_prices_list: List[np.ndarray] = []
     true_prices_list: List[np.ndarray] = []
-    pred_signals_list: List[np.ndarray] = []
+    signal_probs_list: List[np.ndarray] = []
     true_signals_list: List[np.ndarray] = []
     pred_changes_list: List[np.ndarray] = []
     true_changes_list: List[np.ndarray] = []
@@ -771,10 +882,9 @@ def evaluate_model(
             weighted_change_loss += float(change_loss.item()) * bsz
             total_samples += bsz
 
-            pred_sig = torch.argmax(out_signal, dim=-1).reshape(-1) - 1
-            pred_prices_list.append(out_prices.detach().cpu().numpy())
+            pred_prices_list.append(out_prices.detach().float().cpu().numpy())
             true_prices_list.append(y_price.detach().cpu().numpy())
-            pred_signals_list.append(pred_sig.detach().cpu().numpy())
+            signal_probs_list.append(torch.softmax(out_signal.float(), dim=-1).cpu().numpy())
             true_signals_list.append(y_signal.reshape(-1).detach().cpu().numpy())
             pred_changes_list.append(out_changes.reshape(-1).detach().cpu().numpy())
             true_changes_list.append(y_change.reshape(-1).detach().cpu().numpy())
@@ -792,7 +902,10 @@ def evaluate_model(
     true_log = preprocessor.denormalize_price(np.concatenate(true_prices_list, axis=0).astype(np.float64))
     pred_prices = np.exp(pred_log)
     true_prices = np.exp(true_log)
-    pred_signals = np.concatenate(pred_signals_list, axis=0).astype(np.int64)
+    if isinstance(signal_thresholds, str) and signal_thresholds == "config":
+        signal_thresholds = getattr(config, "signal_thresholds", None)
+    signal_probs = np.concatenate(signal_probs_list, axis=0).astype(np.float64)
+    pred_signals = apply_signal_thresholds(signal_probs, signal_thresholds)
     true_signals = np.concatenate(true_signals_list, axis=0).astype(np.int64)
     pred_changes_log = preprocessor.denormalize_change(np.concatenate(pred_changes_list, axis=0).astype(np.float64))
     true_changes_log = preprocessor.denormalize_change(np.concatenate(true_changes_list, axis=0).astype(np.float64))
@@ -820,36 +933,7 @@ def evaluate_model(
     last_closes = close_windows[:, -1]
     tc = float(getattr(config, "transaction_cost", 0.0005))
     segments = _extract_symbol_segments(dataloader, total_samples)
-    if segments is not None and len(segments) > 1:
-        per_symbol_bt: Dict[str, Dict[str, Any]] = {}
-        for sym, start, end in segments:
-            per_symbol_bt[sym] = compute_backtest_metrics(
-                close=last_closes[start:end],
-                signals=pred_signals[start:end],
-                transaction_cost=tc,
-            )
-        bt_vals = list(per_symbol_bt.values())
-        backtest: Dict[str, Any] = {
-            "strategy_return": float(np.mean([b["strategy_return"] for b in bt_vals])),
-            "buy_and_hold_return": float(np.mean([b["buy_and_hold_return"] for b in bt_vals])),
-            "buy_and_hold_gross_return": float(
-                np.mean([b["buy_and_hold_gross_return"] for b in bt_vals])
-            ),
-            "excess_return_vs_buy_and_hold": float(
-                np.mean([b["excess_return_vs_buy_and_hold"] for b in bt_vals])
-            ),
-            "num_trades": int(sum(b["num_trades"] for b in bt_vals)),
-            "transaction_cost": tc,
-            "n_bars": int(total_samples),
-            "aggregation": "equal_weight_mean_across_symbols",
-            "per_symbol": per_symbol_bt,
-        }
-    else:
-        backtest = compute_backtest_metrics(
-            close=last_closes,
-            signals=pred_signals,
-            transaction_cost=tc,
-        )
+    backtest = _backtest_over_segments(last_closes, pred_signals, segments, tc)
 
     # change head = triple-barrier outcome: metrics on the tb_return ratio and on its log
     pred_change_ratio = np.exp(pred_changes_log)
@@ -947,7 +1031,16 @@ def evaluate_model(
         "baselines": baselines,
         "classification": classification,
         "backtest": backtest,
+        "signal_decision": {
+            "rule": "argmax" if signal_thresholds is None else "thresholds",
+            "thresholds": None if signal_thresholds is None else [float(t) for t in signal_thresholds],
+        },
         "_legacy_arrays": legacy_arrays,
+        # raw arrays for threshold selection (keys starting with "_" are not JSON-logged)
+        "_signal_probs": signal_probs,
+        "_true_signals": true_signals,
+        "_last_closes": last_closes,
+        "_segments": segments,
     }
 
     if print_report:
@@ -1107,6 +1200,7 @@ def build_run_log_record(
         "baselines": eval_result.get("baselines"),
         "classification": eval_result.get("classification"),
         "backtest": eval_result.get("backtest"),
+        "signal_decision": eval_result.get("signal_decision"),
     }
     if metadata is not None:
         record["metadata"] = metadata
@@ -1169,6 +1263,11 @@ def save_checkpoint(
 def _config_from_dict(cfg_dict: Dict[str, Any], device: Optional[str] = None) -> ModelConfig:
     valid_fields = {f.name for f in dataclasses.fields(ModelConfig)}
     filtered = {k: v for k, v in cfg_dict.items() if k in valid_fields}
+    # Checkpoints saved before these fields existed were trained with the old behaviour:
+    # fixed-ratio barriers and attention dropout == dropout. Don't apply the new defaults.
+    filtered.setdefault("barrier_mode", "fixed")
+    if "dropout" in filtered:
+        filtered.setdefault("attention_dropout", filtered["dropout"])
     if device is not None:
         filtered["device"] = device
     return ModelConfig(**filtered)
