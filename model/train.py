@@ -14,26 +14,34 @@ from functools import partial
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.tensorboard import SummaryWriter
+from sklearn.metrics import precision_recall_fscore_support, f1_score, confusion_matrix
 
 
-from model import TransformerModel, precompute_freqs_cis, create_attention_mask, ModelConfig
+from model import TransformerModel, precompute_freqs_cis, create_attention_mask, ModelConfig, FocalLoss
 config = ModelConfig()
 
 def collate_fn_global(batch, config):
-    h, d, y = zip(*batch)
-    
+    h, d, y_price, y_signal, y_change = zip(*batch)
+
+
     h = pad_sequence(h, batch_first=True, padding_value=float(config.pad_token_id))
     d = pad_sequence(d, batch_first=True, padding_value=float(config.pad_token_id))
-    y = pad_sequence(y, batch_first=True, padding_value=float(config.pad_token_id))
-    
-    is_positive = (y > 0).float()
+    y_price = pad_sequence(y_price, batch_first=True, padding_value=float(config.pad_token_id))
+    y_signal = pad_sequence(y_signal, batch_first=True, padding_value=float(config.pad_token_id))
+    y_change = pad_sequence(y_change, batch_first=True, padding_value=float(config.pad_token_id))
+
+    is_positive = (y_price > 1).float()
     input_tensors = [h, d]
     
     attention_mask = create_attention_mask(h, float(config.pad_token_id))
 
     return {
         'input': input_tensors,
-        'labels': y,
+        'labels': {
+            'price': y_price,
+            'signal': y_signal,
+            'change': y_change
+        },
         'is_positive': is_positive,
         'attention_mask': attention_mask
     }
@@ -41,8 +49,10 @@ def collate_fn_global(batch, config):
 class PreprocessedMultiScaleStockDataset(Dataset):
     def __init__(self, hourly_path, daily_path, config):
         self.config = config
+        self.all_cols = config.all_cols
         self.feature_cols = config.feature_cols
-        self.target_idx = self.feature_cols.index(config.target_col)
+        self.target_cols = config.target_cols
+        self.target_val_idx = config.all_cols.index(config.target_cols[0])
         self.window_size = config.window_size
         self.future_offset = config.future_offset
         self.hourly_path = hourly_path
@@ -93,42 +103,62 @@ class PreprocessedMultiScaleStockDataset(Dataset):
     def __getitem__(self, idx):
         h_indices, d_indices, future_indices = self.samples[idx]
 
+        exclude_indices = []
+        for i, col in enumerate(self.target_cols):
+            if i != 0:
+                exclude_indices.append(self.all_cols.index(col))
+
         h_data = self.hourly_np[h_indices, 1:]
+        h_data = np.delete(h_data, exclude_indices, axis=1)
         
         if d_indices is not None and self.daily_np is not None:
             d_data = self.daily_np[d_indices, 1:]
+            d_data = np.delete(d_data, exclude_indices, axis=1)
         else:
             d_data = np.empty((0, len(self.feature_cols)), dtype=np.float32)
 
         h_data_tensor = torch.from_numpy(h_data)
         d_data_tensor = torch.from_numpy(d_data)
         
-        norm_val = h_data_tensor[-1, self.target_idx].item()
+        norm_val = h_data_tensor[-1, self.target_val_idx].item()
         
-        h_data_tensor = torch.cat([h_data_tensor, h_data_tensor[:, self.target_idx].unsqueeze(1) / norm_val], dim=1)
+        h_data_tensor = torch.cat([h_data_tensor, h_data_tensor[:, self.target_val_idx].unsqueeze(1) / norm_val], dim=1)
         if d_data_tensor.numel() > 0:
-            d_data_tensor = torch.cat([d_data_tensor, d_data_tensor[:, self.target_idx].unsqueeze(1) / norm_val], dim=1)
+            d_data_tensor = torch.cat([d_data_tensor, d_data_tensor[:, self.target_val_idx].unsqueeze(1) / norm_val], dim=1)
 
-        targets_np = self.hourly_np[future_indices, self.target_idx + 1] # +1 because of the date column
-        targets = torch.from_numpy(targets_np)
-        targets /= norm_val
+        targets = []
+        for i, col in enumerate(self.all_cols):
+            if col in self.target_cols:
+                if i == self.target_val_idx:
+                    target_vals = self.hourly_np[future_indices, i + 1] / norm_val # +1 for exclude date
+                    targets.append(target_vals)
+                else:
+                    targets.append([self.hourly_np[h_indices[-1], i + 1]]) # +1 for exclude date
+        
+        targets = [torch.tensor(t, dtype=torch.float32) for t in targets]
+        target_price = targets[0]
+        target_signal = targets[1]
+        target_change = targets[2]
 
-        return h_data_tensor, d_data_tensor, targets
-
+        return h_data_tensor, d_data_tensor, target_price, target_signal, target_change
+    
 def load_multiscale_stock_data(hourly_paths, daily_paths, config):
     def read_file(path):
         if path is None:
             return []
         with open(path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
+
+            all_cols = config.all_cols
+
             return [
-                [row['Date']] + [float(row[col]) for col in config.feature_cols]
-                for row in reader if all(row[col] != '' for col in config.feature_cols)
+                [row['Date']] + [float(row[col]) for col in all_cols]
+                for row in reader if all(row[col] != '' for col in all_cols)
             ]
 
     def process_fn(hourly_data, daily_data, split):
         def get_stock_area(hourly_data, period):
-            closes = [row[config.feature_cols.index(config.target_col)] for row in hourly_data]
+            closes = [row[config.feature_cols.index(config.target_cols[0])] for row in hourly_data]
             returns = [math.log(closes[i] / closes[i-1]) for i in range(1, len(closes))]
             max_vol = -1
             max_start = 0
@@ -151,7 +181,12 @@ def load_multiscale_stock_data(hourly_paths, daily_paths, config):
     os.makedirs(preprocessed_dir, exist_ok=True)
     
     dataloaders = []
-    
+    all_cols_manual = config.feature_cols.copy()
+    for col in config.target_cols:
+        if col not in all_cols_manual:
+            all_cols_manual.append(col)
+
+
     for i, (h_path, d_path) in enumerate(zip(hourly_paths, daily_paths)):
         split = ['train', 'valid', 'test'][i]
         
@@ -168,14 +203,14 @@ def load_multiscale_stock_data(hourly_paths, daily_paths, config):
             hourly_data_list, daily_data_list = process_fn(hourly_data_list, daily_data_list, split)
             
         if hourly_data_list:
-            hourly_df = pd.DataFrame(hourly_data_list, columns=['Date'] + config.feature_cols)
+            hourly_df = pd.DataFrame(hourly_data_list, columns=['Date'] + all_cols_manual)
             hourly_df['Date'] = pd.to_datetime(hourly_df['Date']).astype(int) / 10**9 # Convert to UNIX timestamp (float)
             hourly_np = hourly_df.sort_values(by='Date').to_numpy(dtype=np.float32)
         else:
-            hourly_np = np.empty((0, len(config.feature_cols) + 1), dtype=np.float32)
+            hourly_np = np.empty((0, len(all_cols_manual)), dtype=np.float32)
 
         if daily_data_list:
-            daily_df = pd.DataFrame(daily_data_list, columns=['Date'] + config.feature_cols)
+            daily_df = pd.DataFrame(daily_data_list, columns=['Date'] + all_cols_manual)
             daily_df['Date'] = pd.to_datetime(daily_df['Date']).astype(int) / 10**9
             daily_np = daily_df.sort_values(by='Date').to_numpy(dtype=np.float32)
         else:
@@ -204,7 +239,7 @@ def load_multiscale_stock_data(hourly_paths, daily_paths, config):
 
 def train_model(model, train_dataloader, validation_dataloader, test_dataloader, config, writer=None):
     startTime = time.time()
-    avg_loss = config.reinit_percent
+    avg_loss = 0.0
     trainLossHistory = []
     validationLossHistory = []
     validationAccuracyHistory = []
@@ -214,28 +249,50 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
     scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.7, patience=15, min_lr= config.min_learning_rate)
     freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=config.device)
 
+    signal_loss_fn = FocalLoss(alpha=torch.tensor(config.signal_loss_weights, dtype=torch.float32).to(config.device))
+
+
     for epoch in range(config.epoch):
         epochStartTime = time.time()
         epoch_loss = 0.0
         batch_count = 0
-        optimizer.zero_grad()
 
         for i, batch in enumerate(train_dataloader):
             input = [x.to(config.device, dtype=torch.float32) for x in batch['input']]
-            labels = batch['labels'].to(config.device, dtype=torch.float32)
+            labels = batch['labels']
+            labels['price'] = labels['price'].to(config.device, dtype=torch.float32)
+            labels['signal'] = labels['signal'].to(config.device, dtype=torch.float32)
+            labels['change'] = labels['change'].to(config.device, dtype=torch.float32)
             attention_mask = batch['attention_mask'].to(config.device, dtype=torch.bool)
 
             # attention_mask is intentionally NOT passed (same as validate_model): every window
             # is a fixed-length slice of past bars (no padding) and targets lie strictly after
             # the window, so bidirectional attention inside the window leaks no future data.
             # If you enable it, pass it in validate_model too to keep train/eval consistent.
-            outputs = model(input, freqs_cis=freqs_cis)
-            loss = F.mse_loss(
-                outputs.view(-1),
-                labels.view(-1),
+            out_prices, out_signal, out_change = model(input, freqs_cis=freqs_cis)
+            price_loss = F.mse_loss(
+                out_prices.view(-1),
+                labels['price'].view(-1),
                 reduction='mean'
             )
 
+            class_weights = torch.tensor(config.signal_loss_weights, dtype=torch.float32).to(config.device)
+            mapped_signals = labels['signal'] + 1
+            # signal_loss = F.cross_entropy(
+            #     out_signal,
+            #     mapped_signals.view(-1).long(),
+            #     reduction='mean',
+            #     weight=class_weights
+            # )
+            signal_loss = signal_loss_fn(out_signal, mapped_signals.view(-1).long())
+            change_loss = F.mse_loss(
+                out_change.view(-1),
+                labels['change'].view(-1),
+                reduction='mean'
+            )
+
+            # print(f"Batch {i+1}/{len(train_dataloader)}, Price Loss: {price_loss.item():.6f}, Signal Loss: {signal_loss.item():.6f}, Change Loss: {change_loss.item():.6f}")
+            loss = config.loss_weights[0] * price_loss + config.loss_weights[1] * signal_loss + config.loss_weights[2] * change_loss
             loss.backward()
             epoch_loss += loss.item()
             batch_count += 1
@@ -245,12 +302,10 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             optimizer.step()
             optimizer.zero_grad()
 
-
-
         avg_loss = epoch_loss / batch_count
         trainLossHistory.append(avg_loss)
 
-        val_loss, val_acc, val_acc_ud, val_accuracies, error_ratios, error_trends = validate_model(model, validation_dataloader, freqs_cis, config)
+        val_loss, val_acc, val_acc_ud, val_accuracies, error_ratios, error_trends, earning_rate, f1_value = validate_model(model, validation_dataloader, freqs_cis, config)
         scheduler.step(val_loss)
         print(f"Validation Loss after Epoch {epoch+1}: {val_loss:.6f}, Validation Accuracy: {val_acc:.2f}")
         model.train()
@@ -279,6 +334,9 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
                 for i, error_trend in enumerate(error_trends):
                     if i+1 in config.future_offset:
                         writer.add_scalar(f'Error Trend/validation_offset_{i+1}', error_trend, epoch+1)
+            if earning_rate is not None:
+                writer.add_scalar('Earning Rate/validation', earning_rate, epoch+1)
+                writer.add_scalar('F1 Score/validation', f1_value, epoch+1)
 
         # if config.learning_rate / 50 > optimizer.param_groups[0]['lr']:
         #     print("Learning rate is too low, stopping training.")
@@ -290,7 +348,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
     elapsedTime = time.time() - startTime
     print(f"Training completed in {elapsedTime:.2f} seconds")
 
-    test_loss, test_accuracy, test_accuracy_ud, test_accuracies, error_ratios, error_trends = validate_model(model, test_dataloader, freqs_cis, config)
+    test_loss, test_accuracy, test_accuracy_ud, test_accuracies, error_ratios, error_trends, earning_rate, f1_value = validate_model(model, test_dataloader, freqs_cis, config)
     print(f"Test Loss: {test_loss:.6f}, Test Accuracy: {test_accuracy:.2f}, Test Accuracy (UD): {torch.tensor(test_accuracy_ud).mean():.2f}")
     if writer:
         writer.add_scalar('Loss/test', test_loss, config.epoch)
@@ -307,6 +365,9 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         if error_trends is not None:
             for i, error_trend in enumerate(error_trends):
                 writer.add_scalar(f'Error Trend/test_offset', error_trend, i+1)
+        if earning_rate is not None:
+            writer.add_scalar('Earning Rate/test', earning_rate, config.epoch)
+            writer.add_scalar('F1 Score/test', f1_value, config.epoch)
 
     return model, trainLossHistory, validationLossHistory, validationAccuracyHistory, elapsedTime
 
@@ -318,23 +379,51 @@ def validate_model(model, dataloader, freqs_cis, config):
     total_error_trends = torch.zeros(max(config.future_offset), device=config.device)
     total_ud_accuracies = torch.zeros(max(config.future_offset), device=config.device)
     batch_count = 0
-    
+    earning_rate = 1
+    input_target_idx = config.all_cols.index(config.target_cols[0])
+
+    inputs = []
+    all_labels = []
+    all_pred_signals = []
+
+    signal_loss_fn = FocalLoss(alpha=torch.tensor(config.signal_loss_weights, dtype=torch.float32).to(config.device))
+
     with torch.no_grad():
         for batch in dataloader:
             input = [x.to(config.device) for x in batch['input']]
-            labels = batch['labels'].to(config.device)
+            labels = batch['labels']
+            labels['price'] = labels['price'].to(config.device, dtype=torch.float32)
+            labels['signal'] = labels['signal'].to(config.device, dtype=torch.float32)
+            labels['change'] = labels['change'].to(config.device, dtype=torch.float32)
+
             attention_mask = batch['attention_mask'].to(config.device)
             is_positive = batch['is_positive'].to(config.device)
 
-            outputs = model(input, freqs_cis=freqs_cis)
-            loss = F.mse_loss(
-                outputs.view(-1),
-                labels.view(-1),
+            out_prices, out_signal, out_changes = model(input, freqs_cis=freqs_cis)
+
+            pred_signals = torch.argmax(out_signal, dim=-1).squeeze(-1) - 1
+            all_pred_signals.append(pred_signals.cpu())
+            all_labels.append(labels['signal'].cpu())
+            
+            inputs.append(input[0][:,-1,input_target_idx])
+
+            price_loss = F.mse_loss(
+                out_prices.view(-1),
+                labels['price'].view(-1),
                 reduction='mean'
             )
 
-            predicted = outputs.squeeze(-1)
-            target = labels.squeeze(-1)
+            mapped_signals = labels['signal'] + 1
+            signal_loss = signal_loss_fn(out_signal, mapped_signals.view(-1).long())
+            
+            change_loss = F.mse_loss(
+                out_changes.view(-1),
+                labels['change'].view(-1),
+                reduction='mean'
+            )
+
+            predicted = out_prices.squeeze(-1)
+            target = labels['price'].squeeze(-1)
 
             error_ratio = torch.abs(predicted - target) / (target + 1e-6)
             total_error_ratios += error_ratio.mean(dim=0)
@@ -348,8 +437,30 @@ def validate_model(model, dataloader, freqs_cis, config):
                 batch_ud_accuracies = (is_positive == (predicted > 1)).float().mean(dim=0)
                 total_ud_accuracies += batch_ud_accuracies
 
-            total_loss += loss.item()
+            total_loss += (config.loss_weights[0] * price_loss + config.loss_weights[1] * signal_loss + config.loss_weights[2] * change_loss).item()
             batch_count += 1
+            
+    all_labels_tensor = torch.cat(all_labels)
+    all_pred_signals_tensor = torch.cat(all_pred_signals)
+    
+    all_labels = all_labels_tensor.flatten().numpy()
+    all_pred_signals = all_pred_signals_tensor.flatten().numpy()
+
+    non_hold_mask = (all_labels != 0)
+
+    labels_for_f1 = all_labels[non_hold_mask]
+    pred_signals_for_f1 = all_pred_signals[non_hold_mask]
+
+    if len(labels_for_f1) > 0 and len(pred_signals_for_f1) > 0:
+        f1_value = f1_score(labels_for_f1, pred_signals_for_f1, average='macro', zero_division=0)
+        cm = confusion_matrix(labels_for_f1, pred_signals_for_f1, labels=[-1, 1])
+        precision, recall, f1, support = precision_recall_fscore_support(
+            labels_for_f1, pred_signals_for_f1, labels=[-1, 1], zero_division=0)
+
+    else:
+        f1_value = 0.0
+        cm = np.array([[0, 0], [0, 0]])
+        precision, recall, f1, support = np.zeros(2), np.zeros(2), np.zeros(2), np.zeros(2)
 
     running_loss = total_loss / batch_count
     
@@ -359,8 +470,55 @@ def validate_model(model, dataloader, freqs_cis, config):
     
     running_accuracy_ud = (total_ud_accuracies / batch_count).cpu().numpy() * 100
     running_accuracy = accuracies.mean()
+
+    inputs_concatenated = torch.cat(inputs)
+    out_signals_concatenated = all_pred_signals_tensor
     
-    return running_loss, running_accuracy, running_accuracy_ud, accuracies, error_ratios, error_trends
+    inputs_concatenated_list = [x.item() for x in inputs_concatenated.flatten()]
+    out_signals_concatenated_list = [x.item() for x in out_signals_concatenated.flatten()]
+
+    earning_rate = compute_cumulative_return_with_position(
+        close=inputs_concatenated_list,
+        labels=out_signals_concatenated_list,
+        horizon=config.window_size
+    )
+
+    print("Confusion Matrix for 'Buy' and 'Sell':")
+    print(cm)
+    print(f" Sell (-1): Precision={precision[0]:.4f}, Recall={recall[0]:.4f}, F1-Score={f1[0]:.4f}, Support={support[0]}")
+    print(f" Buy (1):   Precision={precision[1]:.4f}, Recall={recall[1]:.4f}, F1-Score={f1[1]:.4f}, Support={support[1]}")
+    print(f"sell: {sum(1 for x in out_signals_concatenated_list if x == -1)} "
+          f"hold: {sum(1 for x in out_signals_concatenated_list if x == 0)} "
+          f"buy: {sum(1 for x in out_signals_concatenated_list if x == 1)}")
+    print(f"Overall F1-Score: {f1_value:.4f}")
+
+    return running_loss, running_accuracy, running_accuracy_ud, accuracies, error_ratios, error_trends, earning_rate, f1_value
+
+def compute_cumulative_return_with_position(close, labels, horizon, slippage=0.0015, commission=0.0015):
+    n = len(close)
+    cumulative = 1.0
+    in_position = False
+    entry_price = 0
+    
+    for i in range(n):
+        label = labels[i]
+        
+        if not in_position and label == 1:
+            in_position = True
+            entry_price = close[i] * (1 + slippage)
+        
+        elif in_position and label == -1:
+            exit_price = close[i] * (1 - slippage)
+            ret = (exit_price - entry_price) / entry_price - commission
+            cumulative *= (1 + ret)
+            in_position = False
+            
+    if in_position:
+        exit_price = close[-1] * (1 - slippage)
+        ret = (exit_price - entry_price) / entry_price - commission
+        cumulative *= (1 + ret)
+        
+    return cumulative - 1
 
 if __name__ == "__main__":
     start = time.time()

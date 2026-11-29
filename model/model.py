@@ -10,13 +10,11 @@ class ModelConfig:
     input_feature_variants: int = 1
     window_size: int = 100
     dim_model: int = 512
-    dim_ff: int = 512 # 1024
+    dim_ff: int = 1024
     num_layers: int = 3 # 6
     num_heads: int = 4 # 8
-    dropout: float = 0.1
+    dropout: float = 0.15
     batch_size: int = 64
-    learning_rate: float = 0.0005
-    min_learning_rate: float = 0.000001
     reinit_percent: int = 0
     epoch: int = 200
     # future_offset: list = field(default_factory=lambda: [1])  # [1, 7, 14, 30]
@@ -32,13 +30,29 @@ class ModelConfig:
         'upper_band', 'lower_band', 'bollinger_width',
         'rsi'
         ])
-    target_col: str = 'close'
+    target_cols: list = field(default_factory=lambda: [
+        'close',
+        'labels', 'tb_return'
+    ])
     error_threshold: float = 0.02
+    learning_rate: float = 0.002
+    # best for lr : [0.002, ]
+    min_learning_rate: float = 0.0000000001
+    loss_weights: list = field(default_factory=lambda: [1, 0.00000001, 1])  # weights for price, signal, change losses
+    signal_loss_weights: list = field(default_factory=lambda: [35,1,19]) # weights for sell, hold, buy signals
     pad_token_id: float = 0.0
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
     seed: int = 218
 
     def __post_init__(self):
+        self.all_cols = self.feature_cols.copy()
+        for col in self.target_cols:
+            if col not in self.all_cols:
+                self.all_cols.append(col)
+
+        total_weight = sum(self.signal_loss_weights)
+        self.signal_loss_weights = [w / total_weight / 10 for w in self.signal_loss_weights]
+
         self.input_size = len(self.feature_cols) + 1
         self.dim_head = self.dim_model // self.num_heads
 
@@ -216,6 +230,8 @@ class TransformerModel(nn.Module):
 
         self.norm = RMSNorm(config.dim_model, eps=1e-6)
         self.output_projection = nn.Linear(config.dim_model, max(config.future_offset))
+        self.output_signal = nn.Linear(config.dim_model, 3)
+        self.output_change = nn.Linear(config.dim_model, 1)
 
         self._init_parameters()
 
@@ -252,7 +268,13 @@ class TransformerModel(nn.Module):
 
         predicted_prices = torch.exp(log_return)
         predicted_prices = torch.clamp(predicted_prices, min=0.3, max=2.0)
-        return predicted_prices
+
+        predicted_signals = self.output_signal(last_hidden)
+
+        predicted_changes = self.output_change(last_hidden).squeeze(-1)
+        predicted_changes = torch.clamp(predicted_changes, min=-1.0, max=1.0)
+
+        return predicted_prices, predicted_signals, predicted_changes
 
 def create_attention_mask(input, pad_token_id=0):
     B, T, D = input.shape
@@ -268,3 +290,27 @@ def create_attention_mask(input, pad_token_id=0):
     combined_mask = torch.logical_or(padding_mask, causal_mask)
 
     return combined_mask
+
+class FocalLoss(nn.Module):
+    def __init__(self, alpha=None, gamma=10, reduction='mean'):
+        super(FocalLoss, self).__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.reduction = reduction
+
+    def forward(self, input, target):
+        if self.alpha is not None:
+            weights = self.alpha[target]
+
+        ce_loss = F.cross_entropy(input, target, reduction='none')
+        
+        pt = torch.exp(-ce_loss)
+        
+        focal_loss = weights * ((1 - pt) ** self.gamma) * ce_loss
+
+        if self.reduction == 'mean':
+            return focal_loss.mean()
+        elif self.reduction == 'sum':
+            return focal_loss.sum()
+        else:
+            return focal_loss
