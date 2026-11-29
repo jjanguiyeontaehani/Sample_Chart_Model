@@ -14,6 +14,11 @@ Forecasters (same overlay rules for all, so a gain can be attributed to the fore
   ewma : log-vol of an EWMA (half-life 35 bars) of squared 1h returns, scaled by sqrt(h)
   har  : HAR-RV (log RV over 7/35/147 bars) + time-of-day dummies, linear regression on train
   hgb  : HistGradientBoosting on base + exogenous features (data/exog.py), one model per horizon, pooled symbols
+
+Opt-in additions (defaults above unchanged): harnet / harnet_x (model/harnet.py: OLS-initialised HAR(-X) + residual
+net, QLIKE loss, early stopping on val), ens2 (mean of configurable members, default harnet_x + harx), per-symbol
+target / feature normalisation (``target_norm`` / ``feat_norm``) and cross-sectional commonality features
+(``commonality=True``) for pooled multi-symbol training (see model/pooled.py).
 """
 from __future__ import annotations
 
@@ -135,8 +140,58 @@ def _har_design(F: pd.DataFrame) -> np.ndarray:
     return np.nan_to_num(np.column_stack([F['lrv7'], F['lrv35'], F['lrv147'], sym, tod, F['first'], F['last']]))
 
 
-METHODS = ('ewma', 'har', 'harx', 'harx_lvl', 'hgb', 'ens')
-EXOG_METHODS = ('harx', 'harx_lvl', 'hgb', 'ens')
+METHODS = ('ewma', 'har', 'harx', 'harx_lvl', 'hgb', 'ens')          # original set (CLI default)
+NEW_METHODS = ('harnet', 'harnet_x', 'ens2')                          # opt-in additions
+ALL_METHODS = METHODS + NEW_METHODS
+EXOG_METHODS = ('harx', 'harx_lvl', 'hgb', 'ens', 'harnet_x', 'ens2')
+ENS2_MEMBERS = ('harnet_x', 'harx')
+NORM_SKIP_PREFIX = ('sym_', 'fomc_', 'cpi_', 'earn_')
+NORM_SKIP = ('tod', 'first', 'last', 'dow')
+COMMON_COLS = ('cs_lrv1', 'cs_lrv7', 'cs_lrv35', 'cs_lrv147', 'cs_disp7', 'mkt_lrv1', 'mkt_lrv7', 'mkt_lrv35',
+               'mkt_lrv147')
+
+
+def _harnet_module():
+    """model/harnet.py loaded by file path (``model`` is also the name of model/model.py on some sys.paths)."""
+    import importlib.util
+    name = '_risk_harnet'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                         'harnet.py'))
+        mod = importlib.util.module_from_spec(spec); sys.modules[name] = mod; spec.loader.exec_module(mod)
+    return sys.modules[name]
+
+
+def commonality_features(frames: Dict[str, pd.DataFrame], feats: Dict[str, pd.DataFrame], market: str = 'SPY',
+                         data_dirs=None) -> pd.DataFrame:
+    """Market-wide intraday features on the shared bar grid (row t uses bar-t closes of every symbol only):
+    cross-sectional mean of log RV over 1/7/35/147 bars across ``frames`` (NaN-aware, so late-listed symbols simply
+    do not contribute), cross-sectional std of lrv7, and log RV of the market ETF (``market``, from ``frames`` or
+    the cached 1h files, forward-filled on the grid like data/exog.py)."""
+    import warnings
+    syms = list(frames)
+    n = len(frames[syms[0]])
+    d0 = frames[syms[0]]['Date'].values
+    if any(len(frames[s]) != n or not (frames[s]['Date'].values == d0).all() for s in syms):
+        raise ValueError('commonality features need all symbols on one bar grid (see model/pooled.align_universe)')
+    out = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        for k in (1, 7, 35, 147):
+            M = np.vstack([feats[s][f'lrv{k}'].values for s in syms])
+            out[f'cs_lrv{k}'] = np.nanmean(M, 0)
+            if k == 7:
+                out['cs_disp7'] = np.nanstd(M, 0)
+    if market in frames:
+        c = frames[market]['close'].values.astype(float)
+    else:
+        from data.exog import _load_close
+        dirs = data_dirs or [DEFAULT_DATA_DIR, os.path.join(ROOT, 'data', 'exog', 'alpaca')]
+        c = _load_close(market, pd.DatetimeIndex(pd.to_datetime(frames[syms[0]]['Date'])), dirs).values
+    r = np.nan_to_num(np.r_[0.0, np.diff(np.log(c))])
+    for k in (1, 7, 35, 147):
+        out[f'mkt_lrv{k}'] = 0.5 * np.log(roll_sum(r ** 2, k) + EPS)
+    return pd.DataFrame(out)
 
 
 class VolForecaster:
@@ -153,9 +208,22 @@ class VolForecaster:
     """
 
     def __init__(self, method: str = 'hgb', horizons: Sequence[int] = HORIZONS, use_exog: bool = True,
-                 symbols: Sequence[str] = SYMS, hgb_params: Optional[dict] = None, ewma_halflife: int = 35):
-        if method not in METHODS:
+                 symbols: Sequence[str] = SYMS, hgb_params: Optional[dict] = None, ewma_halflife: int = 35,
+                 harnet_params: Optional[dict] = None, ens_members: Optional[Sequence[str]] = None,
+                 target_norm: str = 'none', feat_norm: str = 'global', commonality: bool = False):
+        if method not in ALL_METHODS:
             raise ValueError(method)
+        if target_norm not in ('none', 'global', 'symbol') or feat_norm not in ('global', 'symbol'):
+            raise ValueError((target_norm, feat_norm))
+        if target_norm != 'none' and method in ('harx_lvl', 'ewma'):
+            raise ValueError(f'target_norm is not supported for {method}')
+        self.harnet_params = dict(harnet_params or {})
+        self.ens_members = tuple(ens_members) if ens_members else (ENS2_MEMBERS if method == 'ens2' else ())
+        if any(m not in ('har', 'harx', 'hgb', 'harnet', 'harnet_x') for m in self.ens_members):
+            raise ValueError(f'ens members {self.ens_members}')
+        self.target_norm, self.feat_norm, self.commonality = target_norm, feat_norm, bool(commonality)
+        self.tnorm: Dict[int, Dict[str, tuple]] = {}
+        self.fscale: Dict[str, dict] = {}
         self.method, self.horizons, self.symbols = method, tuple(int(h) for h in horizons), list(symbols)
         self.use_exog = bool(use_exog) and method in EXOG_METHODS
         self.hgb_params = dict(HGB_PARAMS, **(hgb_params or {}))
@@ -169,10 +237,20 @@ class VolForecaster:
 
     # ---------------------------------------------------------------- features / design
     def features(self, frames: Dict[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:
-        return {s: feature_frame(frames[s], s, self.symbols, self.use_exog) for s in frames}
+        out = {s: feature_frame(frames[s], s, self.symbols, self.use_exog) for s in frames}
+        if self.commonality:
+            C = commonality_features(frames, out)
+            out = {s: pd.concat([F, C], axis=1) for s, F in out.items()}
+        return out
 
     def _parts(self):
+        if self.method == 'ens2':
+            return list(self.ens_members)
         return {'ens': ['hgb', 'harx']}.get(self.method, [self.method])
+
+    def _n_seq(self) -> int:
+        hp = dict(_harnet_module().DEFAULTS, **self.harnet_params)
+        return int(hp['n_seq']) if hp['arch'] == 'tcn' else 0
 
     def _design(self, part: str, F: pd.DataFrame) -> np.ndarray:
         if part == 'hgb':
@@ -180,33 +258,86 @@ class VolForecaster:
         H = _har_design(F)
         if part == 'har':
             return H
-        X = F[self.exog_cols].astype(float).fillna(pd.Series(self.fill)).values
-        if part == 'harx_lvl':  # HAR regressors as variances (levels)
-            H = H.copy(); H[:, :3] = np.exp(2 * H[:, :3])
-        return np.column_stack([H, np.nan_to_num(X)])
+        if part == 'harnet':
+            X = H
+        else:
+            X = F[self.exog_cols].astype(float).fillna(pd.Series(self.fill)).values
+            if part == 'harx_lvl':  # HAR regressors as variances (levels)
+                H = H.copy(); H[:, :3] = np.exp(2 * H[:, :3])
+            X = np.column_stack([H, np.nan_to_num(X)])
+        if part in ('harnet', 'harnet_x') and self._n_seq():   # last n_seq bars of log|r|, oldest first
+            a = F['absr']
+            X = np.column_stack([X] + [a.shift(i).values for i in range(self._n_seq() - 1, -1, -1)])
+        return X
+
+    def _n_lin(self, part: str, F: pd.DataFrame) -> int:
+        return self._design(part, F.iloc[:2]).shape[1] - (self._n_seq() if part in ('harnet', 'harnet_x') else 0)
+
+    # per-symbol feature scaler (feat_norm='symbol'); train rows only
+    def _norm_cols(self, cols) -> List[str]:
+        return [c for c in cols if c not in NORM_SKIP and not c.startswith(NORM_SKIP_PREFIX)]
+
+    def _prep(self, sym: str, F: pd.DataFrame) -> pd.DataFrame:
+        if self.feat_norm != 'symbol':
+            return F
+        sc = self.fscale[sym]; F = F.copy(); cols = list(sc['mu'])
+        F[cols] = (F[cols].astype(float) - pd.Series(sc['mu'])) / pd.Series(sc['sd'])
+        return F
+
+    def _tn(self, h: int, sym: str, n: int):
+        """(off, scl) arrays of the target normalisation for ``n`` rows of ``sym`` (None when target_norm='none')."""
+        if self.target_norm == 'none':
+            return None, None
+        mu, sd = self.tnorm[h][sym]
+        return np.full(n, mu), np.full(n, sd)
 
     # ---------------------------------------------------------------- fit / predict
-    def fit(self, frames: Dict[str, pd.DataFrame], train_end: int, feats=None) -> 'VolForecaster':
-        """Fit on bars [WARM, train_end - h) of every symbol (bar index on each symbol's own frame)."""
+    def fit(self, frames: Dict[str, pd.DataFrame], train_end: int, feats=None,
+            val_end: Optional[int] = None) -> 'VolForecaster':
+        """Fit on bars [WARM, train_end - h) of every symbol (bar index on each symbol's own frame).
+        ``val_end`` is only used by the harnet parts (early stopping on [train_end, val_end - h)); without it they
+        hold out the last 15% of each symbol's training bars (purged by h)."""
         feats = feats if feats is not None else self.features(frames)
         syms = [s for s in self.symbols if s in frames]
         cols = list(feats[syms[0]].columns)
-        self.feature_cols = cols if self.method in ('hgb', 'ens') else []
+        if self.feat_norm == 'symbol':
+            nc = self._norm_cols(cols)
+            self.fscale = {}
+            for s in syms:
+                tr = feats[s][nc].iloc[WARM:train_end].astype(float)
+                mu, sd = tr.mean(), tr.std()
+                sd = sd.where(sd > 1e-12, 1.0).fillna(1.0); mu = mu.fillna(0.0)
+                self.fscale[s] = {'mu': {c: float(v) for c, v in mu.items()}, 'sd': {c: float(v) for c, v in sd.items()}}
+            feats = {s: self._prep(s, feats[s]) if s in self.fscale else feats[s] for s in feats}
+        self.feature_cols = cols if 'hgb' in self._parts() else []
         self.exog_cols = [c for c in cols if c not in _base_cols() and not c.startswith('sym_')] if self.use_exog else []
         if self.exog_cols:
             tr = pd.concat([feats[s][self.exog_cols].iloc[WARM:train_end] for s in syms]).astype(float)
             self.fill = {c: (float(v) if np.isfinite(v) else 0.0) for c, v in tr.mean().items()}
         self.models = {}
+        self.tnorm = {}
         for h in self.horizons:
             if self.method == 'ewma':
                 continue
             self.models[h] = {}
+            if self.target_norm != 'none':
+                ys = {s: future_logvol(frames[s]['close'].values, h)[0][WARM:max(train_end - h, WARM)] for s in syms}
+                allv = np.concatenate(list(ys.values()))
+                g = (float(np.nanmean(allv)), float(np.nanstd(allv)))
+                self.tnorm[h] = {s: ((float(np.nanmean(ys[s])), float(np.nanstd(ys[s]) + 1e-12))
+                                     if self.target_norm == 'symbol' else g) for s in syms}
             for part in self._parts():
+                if part in ('harnet', 'harnet_x'):
+                    self.models[h][part] = self._fit_harnet(part, h, frames, feats, syms, train_end, val_end)
+                    continue
                 X, Y = [], []
                 for s in syms:
                     y, rv2 = future_logvol(frames[s]['close'].values, h)
                     t = np.arange(WARM, max(train_end - h, WARM))
-                    X.append(self._design(part, feats[s].iloc[t])); Y.append(rv2[t] if part == 'harx_lvl' else y[t])
+                    X.append(self._design(part, feats[s].iloc[t])); yt = rv2[t] if part == 'harx_lvl' else y[t]
+                    if self.target_norm != 'none':
+                        mu, sd = self.tnorm[h][s]; yt = (yt - mu) / sd
+                    Y.append(yt)
                 X = np.concatenate(X); Y = np.concatenate(Y); m = np.isfinite(Y)
                 if part == 'hgb':
                     from sklearn.ensemble import HistGradientBoostingRegressor
@@ -220,7 +351,7 @@ class VolForecaster:
         # train-only statistics on decision bars
         self.stats = {}
         for s in syms:
-            P = self.predict_one(s, frames[s], feats[s])
+            P = self._predict_prepped(s, frames[s], feats[s])
             last = feats[s]['last'].values > 0
             self.stats[s] = {}
             for j, h in enumerate(self.horizons):
@@ -238,8 +369,37 @@ class VolForecaster:
                            'symbols': syms}
         return self
 
+    def _fit_harnet(self, part, h, frames, feats, syms, train_end, val_end):
+        HN = _harnet_module().HARNet
+        rows = {'tr': ([], [], [], [], []), 'va': ([], [], [], [], [])}
+        for s in syms:
+            y, rv2 = future_logvol(frames[s]['close'].values, h)
+            hi = max(train_end - h, WARM)
+            if val_end is not None:
+                spans = {'tr': np.arange(WARM, hi), 'va': np.arange(train_end, max(val_end - h, train_end))}
+            else:
+                cut = WARM + int((hi - WARM) * 0.85)
+                spans = {'tr': np.arange(WARM, max(cut - h, WARM)), 'va': np.arange(cut, hi)}
+            for k, t in spans.items():
+                X = self._design(part, feats[s].iloc[t]); off, scl = self._tn(h, s, len(t))
+                rows[k][0].append(X); rows[k][1].append(y[t]); rows[k][2].append(rv2[t])
+                rows[k][3].append(np.zeros(len(t)) if off is None else off)
+                rows[k][4].append(np.ones(len(t)) if scl is None else scl)
+        tr = [np.concatenate(v) for v in rows['tr']]; va = [np.concatenate(v) for v in rows['va']]
+        n_lin = self._n_lin(part, feats[syms[0]])
+        return HN(n_lin, **self.harnet_params).fit(tr[0], tr[1], tr[2], va[0], va[1], va[2], tr[3], tr[4], va[3], va[4])
+
     def predict_one(self, sym: str, df: pd.DataFrame, F: Optional[pd.DataFrame] = None) -> np.ndarray:
         """(n_bars, n_horizons) predicted log RV for every bar of ``df`` (row t = forecast made at close of t)."""
+        if self.method != 'ewma':
+            if F is None:
+                if self.commonality:
+                    raise ValueError('commonality forecasters need F = features(frames) over the whole universe')
+                F = feature_frame(df, sym, self.symbols, self.use_exog)
+            F = self._prep(sym, F)
+        return self._predict_prepped(sym, df, F)
+
+    def _predict_prepped(self, sym: str, df: pd.DataFrame, F: Optional[pd.DataFrame] = None) -> np.ndarray:
         out = np.full((len(df), len(self.horizons)), np.nan)
         if self.method == 'ewma':
             r = np.r_[0.0, np.diff(np.log(df['close'].values.astype(float)))]
@@ -252,10 +412,16 @@ class VolForecaster:
             Xs = {part: self._design(part, F) for part in self._parts()}
             for j, h in enumerate(self.horizons):
                 ps = []
+                off, scl = self._tn(h, sym, len(df))
                 for part, X in Xs.items():
-                    mdl = self.models[h][part]; p = mdl.predict(X)
+                    mdl = self.models[h][part]
+                    if part in ('harnet', 'harnet_x'):
+                        ps.append(mdl.predict(X, off, scl)); continue
+                    p = mdl.predict(X)
                     if part == 'harx_lvl':
                         p = 0.5 * np.log(np.maximum(p, mdl.floor_) + EPS)
+                    if off is not None:
+                        p = off + scl * p
                     ps.append(p)
                 out[:, j] = np.mean(ps, 0)
         out[:WARM] = np.nan
@@ -272,19 +438,34 @@ class VolForecaster:
 
     # ---------------------------------------------------------------- persistence
     def config(self) -> dict:
-        return {'method': self.method, 'horizons': list(self.horizons), 'use_exog': self.use_exog,
-                'symbols': self.symbols, 'hgb_params': self.hgb_params, 'ewma_halflife': self.ewma_halflife}
+        c = {'method': self.method, 'horizons': list(self.horizons), 'use_exog': self.use_exog,
+             'symbols': self.symbols, 'hgb_params': self.hgb_params, 'ewma_halflife': self.ewma_halflife}
+        # opt-in options are written only when used, so existing configs / checkpoints stay identical
+        for k, default in (('harnet_params', {}), ('ens_members', ()), ('target_norm', 'none'),
+                           ('feat_norm', 'global'), ('commonality', False)):
+            v = getattr(self, k)
+            if (tuple(v) if isinstance(v, (list, tuple)) else v) != default:
+                c[k] = list(v) if isinstance(v, tuple) else v
+        return c
 
     def save(self, path: str) -> None:
         import sklearn
         os.makedirs(os.path.dirname(os.path.abspath(path)) or '.', exist_ok=True)
         blob = {'format_version': FORMAT_VERSION, 'config': self.config(), 'feature_cols': self.feature_cols,
                 'exog_cols': self.exog_cols, 'fill': self.fill,
-                'stats': self.stats, 'train_info': self.train_info, 'models': self.models,
+                'stats': self.stats, 'train_info': self.train_info,
+                'models': {h: {p: (m.to_state() if hasattr(m, 'to_state') else m) for p, m in d.items()}
+                           for h, d in self.models.items()},
                 'sklearn_version': sklearn.__version__}
+        if self.tnorm:
+            blob['tnorm'] = self.tnorm
+        if self.fscale:
+            blob['fscale'] = self.fscale
         with open(path, 'wb') as f:
             pickle.dump(blob, f)
-        meta = {k: v for k, v in blob.items() if k != 'models'}
+        meta = {k: v for k, v in blob.items() if k not in ('models', 'fscale')}
+        if 'tnorm' in meta:
+            meta['tnorm'] = {str(h): v for h, v in meta['tnorm'].items()}
         meta['stats'] = {s: {str(h): v for h, v in d.items()} for s, d in self.stats.items()}
         with open(os.path.splitext(path)[0] + '.json', 'w', encoding='utf-8') as f:
             json.dump(meta, f, indent=1)
@@ -296,8 +477,18 @@ class VolForecaster:
         if blob.get('format_version') != FORMAT_VERSION:
             raise ValueError(f'{path}: format {blob.get("format_version")} != {FORMAT_VERSION}')
         c = blob['config']
-        self = cls(c['method'], c['horizons'], c['use_exog'], c['symbols'], c['hgb_params'], c['ewma_halflife'])
-        self.models = {int(h): m for h, m in blob['models'].items()}
+        self = cls(c['method'], c['horizons'], c['use_exog'], c['symbols'], c['hgb_params'], c['ewma_halflife'],
+                   c.get('harnet_params'), c.get('ens_members'), c.get('target_norm', 'none'),
+                   c.get('feat_norm', 'global'), c.get('commonality', False))
+        self.models = {}
+        for h, d in blob['models'].items():
+            self.models[int(h)] = {}
+            for p, m in d.items():
+                if isinstance(m, dict) and m.get('__harnet__'):
+                    m = _harnet_module().HARNet.from_state(m)
+                self.models[int(h)][p] = m
+        self.tnorm = {int(h): v for h, v in blob.get('tnorm', {}).items()}
+        self.fscale = blob.get('fscale', {})
         self.exog_cols, self.fill = blob['exog_cols'], blob['fill']
         self.feature_cols, self.stats, self.train_info = blob['feature_cols'], blob['stats'], blob['train_info']
         return self
@@ -327,7 +518,7 @@ class VolForecaster:
         for f in (folds if folds is not None else range(n_folds)):
             a, b, L = cls.fold_bounds(n, f, n_folds)
             a, b, L = snap(a), snap(b), (snap(L) if L < n else n)
-            fc = cls(**kw).fit(frames, a, feats)
+            fc = cls(**kw).fit(frames, a, feats, val_end=b)
             yield f, (a, b, L), fc, fc.predict(frames, feats)
 
 
@@ -518,6 +709,8 @@ def policy_grid(family: str) -> List[OverlayConfig]:
                         G.append(OverlayConfig('combo', h, k, 1.0, 0.0, 0.1, 1.0, hi, 1.0, dd))
     elif family == 'vt_fixed':      # a pre-set default (no val selection) to check robustness of the selection
         G.append(OverlayConfig('vt', 7, 1.0, 1.0, 0.0, 0.1, 1.0))
+    elif family == 'vt_default':    # opt-in: the recommended deployment default (= DEFAULT_POLICY below)
+        G.append(OverlayConfig('vt', 30, 0.6, 1.0, 0.0, 0.2, 0.5))
     elif family == 'bh':
         G.append(OverlayConfig('bh'))
     return G
@@ -792,13 +985,13 @@ def main(argv=None):
     b.add_argument('--data-dir', default=DEFAULT_DATA_DIR)
     b.add_argument('--symbols', nargs='+', default=SYMS)
     b.add_argument('--folds', type=int, default=3)
-    b.add_argument('--forecasters', nargs='+', default=list(METHODS), choices=METHODS)
+    b.add_argument('--forecasters', nargs='+', default=list(METHODS), choices=ALL_METHODS)
     b.add_argument('--boot', type=int, default=4000)
     b.add_argument('--out', default=os.path.join(ROOT, 'runs', 'risk'))
     f = sub.add_parser('fit')
     f.add_argument('--data-dir', default=DEFAULT_DATA_DIR)
     f.add_argument('--symbols', nargs='+', default=SYMS)
-    f.add_argument('--method', default=DEFAULT_METHOD, choices=METHODS)
+    f.add_argument('--method', default=DEFAULT_METHOD, choices=ALL_METHODS)
     f.add_argument('--policy', default=None, help='OverlayConfig as JSON (default: DEFAULT_POLICY)')
     f.add_argument('--out', default=os.path.join(ROOT, 'checkpoints', 'risk'))
     p = sub.add_parser('predict')
