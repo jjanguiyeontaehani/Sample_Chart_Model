@@ -1,70 +1,131 @@
 # Sample_Chart_Model
 
-시간봉(1h) 차트로 다중 horizon 수익률, 매수/매도 신호(3-class), triple-barrier 결과를 함께 예측하는 Transformer 모델.
+1시간봉(1h) 주가 차트 window를 입력으로 받아 세 가지를 동시에 예측하는 Transformer(RoPE, 3개 head)다.
 
-## 구성
+- **price head**: horizon(`future_offset`, 기본 1·3·7·14·30봉)별 log return `log(close[t+k]/close[t])`
+- **signal head**: triple-barrier 라벨 3-class(−1 매도 / 0 보유 / 1 매수)
+- **change head**: triple-barrier 결과 수익률 `log(tb_return)`
 
-| 파일 | 역할 |
+> **상태**: P0~P4 수정(RoPE, 시간순 split, stationary feature, train-only scaler, log-return target, 평가 체계) 이후 **실데이터 학습은 한 번도 하지 않았다.** 아래 "알려진 제약" 참고.
+
+## 데이터 흐름
+
+```
+data/*.csv (Date, open, high, low, close, volume [+ 예전 지표 열, 무시])
+   │ preprocessing.read_price_csv
+   ▼
+원시 OHLCV ──► 과거 봉만으로 지표 재계산 ──► stationary feature 변환 ──► warm-up 행 삭제(채우지 않음)
+   │                                                       (preprocessing.prepare_series)
+   │ labels.triple_barrier_labels(close)  → signal / tb_return target (recompute_labels=True)
+   ▼
+시간순 split: train | purge/embargo | val | purge/embargo | test      (evaluate.compute_chronological_splits)
+   │
+   ├─ train 행만으로 Preprocessor.fit: feature mean/std, offset별 target std, 클래스 가중치
+   ▼
+Dataset/DataLoader (train만 shuffle) ──► TransformerModel ──► loss(MSE + Focal + MSE) ──► train_model
+   │                                                                     │
+   │                                                          save_checkpoint (weights+config+Preprocessor)
+   ▼                                                                     ▼
+evaluate_model: persistence/drift baseline 대비 skill, 방향 정확도, 3-class 지표, 거래비용 backtest
+   └─► runs/metrics.jsonl (한 줄 = 한 번의 평가)          predict.py: 마지막 window 예측
+```
+
+세부 규칙(요약):
+- CSV의 지표 열은 쓰지 않는다(예전 notebook이 warm-up NaN을 미래 값으로 bfill했음). 원시 OHLCV에서 다시 계산한다.
+- feature는 가격 수준에 의존하지 않는 비율/수익률이다. 이름 목록은 `preprocessing.AVAILABLE_FEATURES`, 기본값은 `configs/default.toml`의 `feature_cols`.
+- 정규화 통계는 **train split만** 사용한다. val/test 통계는 쓰지 않는다. 스케일러는 symbol 공통(global)이다.
+- price target은 offset별 train std로 나눈 log return(평균은 빼지 않음 → 0 = persistence). 출력은 clamp 없는 linear.
+- signal loss는 FocalLoss(γ=2), 클래스 가중치는 train 역빈도(`signal_loss_weights=None`).
+- 평가는 모델 출력을 `exp(z·std_k)` 가격 비율로 되돌려 persistence(비율 1) 대비 MSE/skill을 계산한다.
+
+## 파일 구성
+
+| 경로 | 역할 |
 |---|---|
-| `model/model.py` | `ModelConfig`, `TransformerModel`(RoPE, 3개 head), `FocalLoss` |
-| `model/preprocessing.py` | 학습·평가·예측이 함께 쓰는 전처리(`read_price_csv` → `prepare_series`)와 train split에서만 fit하는 `Preprocessor` |
-| `model/labels.py` | triple-barrier 라벨(`triple_barrier_labels`), notebook에서 옮김 |
-| `model/train.py` | Dataset/DataLoader(`load_multiscale_stock_data`), `train_model` |
-| `model/evaluate.py` | 시간순 split(purge/embargo), baseline, 지표, backtest, JSONL 로그, checkpoint 저장/로드, 평가 CLI |
-| `model/predict.py` | checkpoint로 CSV의 마지막 window를 예측 |
-| `parse_chart.ipynb` | yfinance 다운로드, CSV 생성(라벨은 `model/labels.py`에서 import) |
+| `model/model.py` | `ModelConfig`(모든 설정의 기본값), `load_config`, `TransformerModel`, `FocalLoss` |
+| `model/preprocessing.py` | `read_price_csv`, `prepare_series`, train에서만 fit하는 `Preprocessor` |
+| `model/labels.py` | triple-barrier 라벨(`triple_barrier_labels`) |
+| `model/train.py` | `load_multiscale_stock_data`, `train_model`, 학습 CLI(`main`) |
+| `model/evaluate.py` | split(purge/embargo), baseline, 지표, backtest, JSONL 로그, checkpoint 저장/로드, 평가 CLI |
+| `model/predict.py` | checkpoint로 CSV 마지막 window 예측 |
+| `configs/default.toml` | 모든 설정 필드의 기본값과 설명 |
+| `parse_chart.ipynb` | CSV 생성 notebook(아래 참고) |
+| `tests/` | pytest 스위트(합성 데이터, CPU) |
+| `scripts/test.ps1`, `scripts/test.sh` | 테스트 실행 래퍼 |
 
-`train.py`는 `from model import ...`를 쓰므로 `model/`이 `sys.path`에 있어야 한다(`model/`에서 실행하거나 `python model/train.py`로 실행).
+코드는 설치되는 패키지가 아니라 `model/` 안의 모듈이다(`from model import ...`가 `model/model.py`를 가리킴). 그래서 `python model/train.py`처럼 스크립트로 실행하거나, pytest가 `pythonpath = ["model"]`로 잡아 준다.
 
-## 데이터 파이프라인 (P2)
+## 환경 설정
 
-1. CSV에서 `Date`와 원시 OHLCV만 읽는다. CSV에 저장된 지표 열은 쓰지 않는다. 예전 notebook이 warm-up NaN을 bfill(미래 값으로 채움)해서 저장했기 때문이다.
-2. 과거 봉만으로 지표를 다시 계산하고, 가격 수준에 의존하지 않는(stationary) feature로 바꾼다. 기본 목록은 `ModelConfig.feature_cols`에 있고, 쓸 수 있는 이름은 `preprocessing.AVAILABLE_FEATURES`에 있다.
-   - `log_return`=log(close/prev_close), `open_close`=open/close−1, `sma_k_close`=sma_k/close−1, `upper/lower_band_close`, `bollinger_width_close`=width/close, `rsi_centered`=rsi/100−0.5, `macd*_close`=MACD 계열/close, `log_volume_z`=log(1+volume)의 50봉 rolling z-score. `high_close`, `low_close`는 선택 사항이다.
-3. 앞쪽 warm-up 행은 채우지 않고 **삭제**한다(NaN 지표 구간, 최소 `min_warmup_bars`=50). 삭제는 split 전에 하고, `bar_offset`/`get_sample_bar_indices`는 원본 CSV 행 번호를 그대로 돌려준다.
-4. split(시간순 또는 cross_symbol)을 나눈 뒤 **train split 행만으로** `Preprocessor`를 fit한다.
-   - feature별 mean/std 하나를 모든 symbol에 공통으로 쓴다(global). 이유: feature가 이미 비율·수익률이라 symbol 간 스케일 차이가 작고, symbol별 변동성 차이는 정보로 남겨 두는 편이 낫다. 또 `cross_symbol` 모드에서는 val/test symbol에 train 행이 없어 symbol별 fit이 불가능하다.
-   - 스케일된 feature는 ±`feature_clip`(10σ)으로 자른다.
-   - val/test 통계는 쓰지 않는다(`tests/test_p2p3.py`에서 검증).
+Python ≥ 3.13. 저장소 루트에서 uv로 가상환경을 만든다(기존 `.venv`가 깨져 있으면 지우고 새로 만든다).
 
-## Target·loss (P3)
+```sh
+uv venv --python 3.13 .venv
+# CPU 전용 torch (GPU면 이 줄 대신 해당 CUDA index를 지정)
+uv pip install --python .venv/Scripts/python.exe torch --index-url https://download.pytorch.org/whl/cpu
+uv pip install --python .venv/Scripts/python.exe -r pyproject.toml --extra dev
+# notebook도 쓸 때: 위 줄 끝에 --extra notebook
+```
 
-- **price head**: `future_offset`(기본 `[1, 3, 7, 14, 30]`)마다 log return `log(close[t+k]/close[t])`를 train std_k로 나눈 값. 출력은 단순 linear이고 exp/clamp가 없다. horizon이 길수록 분산이 커지므로 offset별로 정규화해 모든 horizon이 비슷한 비중으로 학습되게 했다. std로만 나누고 평균은 빼지 않으므로 0은 그대로 persistence를 뜻한다.
-- **change head**: `log(tb_return)`(triple-barrier 결과)를 train std로 나눈 값. 출력은 clamp 없는 linear.
-- **signal head**: triple-barrier 라벨(−1/0/1). `FocalLoss(gamma=focal_gamma=2.0)`를 쓰고, class weight는 train split의 역빈도로 정한다(`signal_loss_weights=None`). 값을 직접 주면 그대로 쓴다.
-- `loss_weights` 기본값은 `[1, 1, 1]`. 세 target이 모두 단위 스케일 근처라서 이 값이면 signal head도 실제로 학습된다. backtest는 학습된 signal head의 argmax를 쓴다.
-- 라벨은 target일 뿐 feature로 쓰지 않는다. `recompute_labels=True`(기본)이면 로더가 close에서 `labels.py`로 라벨을 다시 계산하고, CSV의 `labels`/`tb_return` 열은 무시한다(`tb_profit_take`=0.05, `tb_stop_loss`=0.07, `barrier_horizon`=15). 결과를 알 수 없는 series 끝 행은 sample에서 뺀다.
-- DataLoader는 train만 `shuffle=True`이다. val/test는 시간순을 유지한다(symbol별 backtest가 시간순에 의존).
+의존성은 `pyproject.toml` 한 곳에서만 관리한다(`requirements.txt` 없음). 최소 버전은 테스트에 사용한 버전이다: torch 2.15, numpy 2.5.5, pandas 3.1.1, scikit-learn 1.9.1, tensorboard 2.21, pytest 9.2. Linux/macOS는 `.venv/bin/python`을 쓴다.
 
-## 평가
+## 테스트
 
-`evaluate_model`은 모델 출력(정규화 log return)을 `exp(z·std_k)` 가격 비율로 되돌린 뒤 P1 지표를 계산한다. 지표는 persistence(비율 1 = log return 0) 대비 MSE와 skill, drift baseline, 방향 정확도, 3-class/non-hold 분류, 거래비용을 넣은 backtest다. loss는 학습과 같은 정규화 공간 값이고, offset별 `log_skill_score`도 함께 기록한다. 원시 close는 feature가 아니라 batch의 `close_window`로 전달되어 drift baseline과 backtest에만 쓴다.
+```sh
+.venv/Scripts/python.exe -m pytest                  # 저장소 루트에서. CPU, 약 10초
+pwsh scripts/test.ps1 [pytest 인자]                  # 같은 일을 CUDA를 숨기고 실행 (sh scripts/test.sh도 있음)
+.venv/Scripts/python.exe -m pytest -m "not slow"    # slow 마커 제외(현재 slow 테스트는 없음)
+```
+
+`tests/test_smoke_pipeline.py`가 합성 CSV로 학습(1 epoch) → checkpoint → 로드 → `evaluate.py` → `predict.py`를 끝까지 돌린다. 실데이터는 쓰지 않는다.
+
+## 설정
+
+기본값은 코드(`ModelConfig`)에 있고, 실험별 값은 설정 파일과 CLI로 바꾼다. 전체 필드 설명은 **`configs/default.toml`** 한 곳에 있다(테스트가 코드 기본값과 일치하는지 검사한다).
+
+우선순위: `ModelConfig` 기본값 < `--config` 파일(.toml/.json) < `--set key=value` < `--epoch/--device/--seed/--checkpoint-path`. 알 수 없는 키는 오류다.
+
+## 학습 (명령만; 실데이터 학습은 아직 안 돌렸다)
+
+```sh
+python model/train.py --data data/AAPL_1h_2023-08-15_2025-08-14.csv data/GOOGL_1h_2023-08-15_2025-08-14.csv \
+    --config configs/my_experiment.toml --set epoch=50 --device cuda
+```
+
+- `--data`: 시간봉 CSV 하나 이상. `chronological`(기본)이면 파일마다 시간순으로 train/val/test를 나눈다. `split_mode=cross_symbol`이면 정확히 3개(train, valid, test).
+- 산출물(모두 git 제외): checkpoint `checkpoints/seed_<seed>_window_<W>.pt`, TensorBoard `logs/seed_<seed>/window_<W>/`, 평가 로그 `runs/metrics.jsonl`, 곡선 요약 `runs/performance.txt`, scaler 사본 `preprocessed_data/preprocessor.json`.
+
+## 평가·예측
 
 ```sh
 python model/evaluate.py --checkpoint checkpoints/xxx.pt --data data/AAPL_1h_....csv --split test
 python model/predict.py  --checkpoint checkpoints/xxx.pt --data data/AAPL_1h_....csv
 ```
 
-## Checkpoint
+평가와 예측은 checkpoint에 저장된 scaler를 그대로 쓰고 다시 fit하지 않는다. checkpoint는 `format_version=2`(weights, config, feature_cols, future_offset, Preprocessor)이며, 이전 형식(`.pth`, raw state_dict, P1 dict)은 입력·출력 형식이 달라 명확한 오류와 함께 거부한다. 다시 학습해야 한다.
 
-`save_checkpoint(model, config, path, preprocessor=...)`는 `format_version=2`, weights, config, `feature_cols`, `future_offset`, preprocessor(scaler·target std·class weight·train 평균 비율)를 한 파일에 저장한다. `load_checkpoint`는 `(model, config, preprocessor)`를 돌려준다. 평가와 예측은 저장된 scaler를 그대로 쓰고 다시 fit하지 않는다. P2/P3 이전 checkpoint(raw state_dict, P1 dict)는 입력과 출력 형식이 달라 명확한 오류와 함께 거부한다. 다시 학습해야 한다. `python model/train.py`는 `checkpoints/seed_<seed>_window_<W>.pt`에 저장한다.
+**지표·로그 위치**: `runs/metrics.jsonl`. 한 줄이 JSON 한 개이며 `timestamp, git_commit, seed, split_mode, split_name, config, n_samples, loss, per_offset, aggregate, baselines, classification, backtest`(+`metadata.checkpoint_path`)를 담는다. 평가 CLI에서는 `--no-log`로 끈다.
 
-## CSV 재생성
+## CSV 생성: `parse_chart.ipynb`
 
-필수는 아니다. 로더가 원시 OHLCV에서 feature와 라벨을 다시 계산하므로 기존 CSV를 그대로 쓸 수 있다. 기존 TQQQ CSV에는 notebook 버그(두 barrier가 모두 맞고 pt가 먼저일 때 `/ current_value`가 빠짐)로 `tb_return`에 원시 가격이 들어간 행이 8개 있다. 기본 설정(`recompute_labels=True`)에서는 이 열을 쓰지 않는다. CSV 자체를 고치려면 `parse_chart.ipynb`에서 `symbol`/`resolution`/날짜를 정하고 저장소 루트에서 cell 0 → 2 → 4를 실행한다. cell 4는 `model/labels.py`를 import하고, 이제 지표를 bfill하지 않는다.
+로더가 원시 OHLCV에서 feature와 라벨을 다시 계산하므로 **기존 CSV를 그대로 써도 된다.** notebook은 CSV를 새로 받거나 라벨 파라미터를 탐색할 때만 쓴다(`--extra notebook` 필요).
 
-## 테스트
+- cell 0: import. `model/labels.py`의 `triple_barrier_labels`를 import한다(저장소 루트에서 실행해야 `model/`을 찾는다).
+- cell 1: `symbol`/`resolution`/`from_date`/`to_date` 지정.
+- cell 2: yfinance 다운로드 → 지표 계산(bfill 없음) → `data/{symbol}_{resolution}_{from}_{to}.csv` 저장.
+- cell 3: 차트 그림(선택).
+- cell 4: 라벨 파라미터(pt/sl/horizon) 점수 탐색 후 CSV에 `labels`, `tb_return` 열을 추가해 다시 저장.
 
-학습은 합성 데이터로만 CPU에서 몇 초 동안 돌린다.
+CSV 재생성: 저장소 루트에서 notebook을 열고 cell 1 값을 정한 뒤 cell 0 → 1 → 2 → 4 순서로 실행한다.
 
-```sh
-uv venv --python 3.13 <venv> && uv pip install --python <venv> torch --index-url https://download.pytorch.org/whl/cpu
-uv pip install --python <venv> pytest numpy pandas tensorboard scikit-learn
-<venv>/Scripts/python.exe -m pytest tests -q
-```
+기존 `TQQQ_1h_2023-08-15_2025-08-14.csv`는 예전 notebook 버그(두 barrier가 모두 맞고 pt가 먼저일 때 `/ current_value` 누락)로 `tb_return` 8행에 원시 가격이 들어 있다. 기본 설정(`recompute_labels=True`)은 이 열을 쓰지 않아 영향이 없다. 파일 자체를 고치려면 위 방법으로 재생성한다. notebook cell 4의 점수 탐색은 `trade_count < min_trades`일 때 정의되기 전의 `score`를 참조하던 버그를 `continue`로 고쳤다.
 
-## 남은 일 / 알려진 제약
+## 알려진 제약 / 아직 검증하지 않은 것
 
-- daily 입력(`daily_paths`)은 무시한다. 모델 forward가 hourly window(`x[0]`)만 쓰기 때문이다.
-- notebook의 파라미터 탐색 점수(`score`)와 `exit(1)` 로직은 손대지 않았다(`trade_count < min_trades`이면 정의되기 전의 `score`를 참조해 NameError가 난다).
-- 실제 데이터 학습·검증은 아직 하지 않았다(owner 정책).
+- **실데이터 학습·평가를 한 번도 하지 않았다.** 테스트는 합성 데이터의 동작(누수 없음, 왕복 변환, 1 step 갱신, 끝까지 도는 파이프라인)만 확인한다. 성능·과적합·backtest 수익은 미검증이다.
+- 예전 checkpoint(`.pth`)는 호환되지 않는다(RoPE 수정, layer별 가중치, 입출력 형식 변경). 재학습 필요.
+- `daily_paths`는 무시한다(모델은 hourly window만 사용).
+- `reinit_percent`는 예약 필드로 아직 쓰이지 않는다. `val_clip_range`는 기본 0(끔).
+- symbol 공통 scaler를 쓴다. symbol별 scaler와의 비교는 하지 않았다.
+- `data/`의 `TQQQ_... copy.csv`는 중복 파일이다(건드리지 않음).
+- GPU 경로와 장시간 학습은 테스트하지 않았다(테스트는 CPU 전용).

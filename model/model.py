@@ -23,15 +23,15 @@ class ModelConfig:
     window_size: int = 100
     dim_model: int = 512
     dim_ff: int = 1024
-    num_layers: int = 3 # 6
-    num_heads: int = 4 # 8
+    num_layers: int = 3
+    num_heads: int = 4
     dropout: float = 0.15
     batch_size: int = 64
     reinit_percent: int = 0
     epoch: int = 200
     # Prediction horizons (bars). The price head outputs one value per offset, in this order.
     future_offset: list = field(default_factory=lambda: [1, 3, 7, 14, 30])
-    # val_clip_range: int = 400
+    # Keep only the N-bar window with the largest volatility in val/test (0 = use the whole split)
     val_clip_range: int = 0
     # Stationary input features (names from preprocessing.AVAILABLE_FEATURES). Order = input column order.
     feature_cols: list = field(default_factory=lambda: list(DEFAULT_FEATURE_COLS))
@@ -46,7 +46,6 @@ class ModelConfig:
     tb_stop_loss: float = 0.07
     error_threshold: float = 0.02
     learning_rate: float = 0.002
-    # best for lr : [0.002, ]
     min_learning_rate: float = 0.0000000001
     loss_weights: list = field(default_factory=lambda: [1.0, 1.0, 1.0])  # price, signal, change (all targets ~unit scale)
     # [sell, hold, buy] class weights for the focal loss; None = inverse frequency on the train split.
@@ -235,14 +234,6 @@ class TransformerModel(nn.Module):
         self.layer_count = config.num_layers
 
         self.conv1d = Conv1d(config.input_size, config.dim_model, kernel_size=3, padding=1)
-        # self.conv1ds = nn.ModuleList([
-        #     Conv1d(config.input_size, config.dim_model, kernel_size=3, padding=1) for _ in range(config.input_feature_variants)
-        # ])
-        # self.concat_projection = nn.Sequential(
-        #     nn.Linear(config.dim_model * config.input_feature_variants, config.dim_model),
-        #     nn.GELU(),
-        #     nn.Dropout(config.dropout)
-        # )
         self.embedding_dropout = nn.Dropout(config.dropout)
 
         # Independent weights per layer. NOTE: this renames state_dict keys from
@@ -275,13 +266,6 @@ class TransformerModel(nn.Module):
 
         x = self.conv1d(x[0])
 
-        # x_all = []
-        # # x is list of tensors for each feature variant
-        # for i, sub_x in enumerate(x):
-        #     x_all.append(self.conv1ds[i](sub_x))
-        # x = torch.cat(x_all, dim=-1)
-        # x = self.concat_projection(x)
-        
         x = self.embedding_dropout(x)
 
         for layer in self.layers:
@@ -338,3 +322,42 @@ class FocalLoss(nn.Module):
             return focal_loss.sum()
         else:
             return focal_loss
+
+
+# ---------------------------------------------------------------------------
+# Config files: defaults live in ModelConfig; experiments override them from a file
+# (configs/*.toml or *.json) and/or CLI `--set key=value`. See configs/default.toml.
+# ---------------------------------------------------------------------------
+def load_config(path=None, overrides=None) -> ModelConfig:
+    """Build a ModelConfig: dataclass defaults < config file < ``overrides`` dict.
+
+    ``path`` is a .toml or .json file with a flat table of ModelConfig fields (a
+    ``[model]`` table is also accepted). Unknown keys raise ValueError (typo guard).
+    """
+    import dataclasses
+    import json
+    import os
+
+    values = {}
+    if path:
+        ext = os.path.splitext(str(path))[1].lower()
+        if ext == ".toml":
+            import tomllib
+            with open(path, "rb") as f:
+                values = tomllib.load(f)
+        elif ext == ".json":
+            with open(path, "r", encoding="utf-8") as f:
+                values = json.load(f)
+        else:
+            raise ValueError(f"config file must be .toml or .json, got {path!r}")
+        if isinstance(values.get("model"), dict):
+            values = values["model"]
+    values = {**values, **(overrides or {})}
+    valid = {f.name for f in dataclasses.fields(ModelConfig) if f.init}
+    unknown = sorted(set(values) - valid)
+    if unknown:
+        raise ValueError(f"unknown config field(s) {unknown}; valid fields: {sorted(valid)}")
+    for key in ("split_ratios", "split_date_cutoffs"):
+        if isinstance(values.get(key), list):
+            values[key] = tuple(values[key])
+    return ModelConfig(**values)

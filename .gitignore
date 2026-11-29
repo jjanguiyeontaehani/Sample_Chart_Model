@@ -13,3 +13,4 @@ checkpoints/
 
 # Virtual environments
 .venv
+performance.txt

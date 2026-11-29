@@ -1,0 +1,62 @@
+# Sample_Chart_Model 설정 파일. 값은 model/model.py 의 ModelConfig 기본값과 같다
+# (tests/test_config.py 가 둘이 어긋나지 않는지 검사한다).
+# 실험할 때는 이 파일을 복사해 바꾼 값만 남기면 된다(없는 키는 기본값 사용):
+#   python model/train.py --data data/AAPL_1h_....csv --config configs/my_experiment.toml
+# 그 위에 CLI에서 `--set key=value` 또는 --epoch/--device/--seed 로 덮어쓸 수 있다.
+# 우선순위: ModelConfig 기본값 < 이 파일 < --set < 전용 플래그.
+# input_size 는 len(feature_cols) 로 자동 계산되므로 적지 않는다.
+
+# ---- 모델 구조 ----
+window_size = 100          # 입력 window 길이(봉 수)
+dim_model = 512            # Transformer hidden 차원
+dim_ff = 1024              # feed-forward 차원
+num_layers = 3             # layer 수(layer마다 독립 가중치)
+num_heads = 4              # attention head 수(dim_model 이 나누어떨어져야 함)
+dropout = 0.15
+input_feature_variants = 1 # 입력 feature 묶음 수(현재 1만 사용: max_len = window_size * 이 값)
+pad_token_id = 0.0         # padding 값(attention mask 계산용)
+
+# ---- 학습 ----
+batch_size = 64
+epoch = 200                # 전체 epoch 수. 빠른 확인은 --set epoch=1 로 덮어쓴다
+learning_rate = 0.002
+min_learning_rate = 1e-10  # ReduceLROnPlateau 하한
+reinit_percent = 0         # 예약 필드(현재 사용 안 함)
+seed = 218                 # 0 이면 seed 고정 안 함
+device = "cuda"            # 코드 기본값은 cuda 사용 가능 시 cuda, 아니면 cpu. CPU에서는 "cpu"로 지정
+loss_weights = [1.0, 1.0, 1.0]   # [price, signal, change] loss 가중치
+focal_gamma = 2.0                # signal head FocalLoss gamma
+# signal_loss_weights = [1.0, 1.0, 1.0]  # [sell, hold, buy] class weight. 생략하면 train split 역빈도
+
+# ---- feature / 전처리 ----
+feature_cols = [           # 쓸 수 있는 이름: preprocessing.AVAILABLE_FEATURES
+  "log_return", "open_close",
+  "macd_close", "macd_signal_close", "macd_hist_close",
+  "sma_10_close", "sma_20_close", "sma_50_close",
+  "upper_band_close", "lower_band_close", "bollinger_width_close",
+  "rsi_centered", "log_volume_z",
+]
+min_warmup_bars = 50       # 앞쪽에서 삭제할 지표 warm-up 행 수(채우지 않음)
+volume_z_window = 50       # log-volume rolling z-score 창
+feature_clip = 10.0        # 스케일된 feature를 ±이 값(σ)으로 자름, 0 이면 끔
+
+# ---- target / label ----
+future_offset = [1, 3, 7, 14, 30]  # 예측 horizon(봉). 증가 순서 양의 정수
+normalize_targets = true   # log return target을 train std로 나눔
+recompute_labels = true    # CSV의 labels/tb_return 무시하고 close에서 triple-barrier 재계산
+tb_profit_take = 0.05      # triple-barrier 익절 비율
+tb_stop_loss = 0.07        # triple-barrier 손절 비율
+barrier_horizon = 15       # triple-barrier 최대 보유 봉 수(purge 간격에도 포함)
+
+# ---- split ----
+split_mode = "chronological"        # "chronological"(시간순) | "cross_symbol"(파일 3개 = train/valid/test)
+split_ratios = [0.7, 0.15, 0.15]    # chronological 의 train/val/test 비율
+# split_date_cutoffs = ["2025-01-01", "2025-05-01"]  # [val 시작일, test 시작일], 주면 split_ratios 보다 우선
+embargo_bars = 0           # purge 간격 외 추가 embargo 봉 수
+val_clip_range = 0         # >0 이면 val/test 에서 변동성이 가장 큰 N봉 구간만 사용, 0 이면 전체
+
+# ---- 평가 / 기록 ----
+error_threshold = 0.02     # 예측 가격 비율 오차가 이 값 미만이면 정확으로 센다(threshold accuracy)
+transaction_cost = 0.0005  # backtest 편도 거래비용
+metrics_log_path = "runs/metrics.jsonl"  # 평가 결과 JSONL 로그
+# checkpoint_path = "checkpoints/model.pt" # 생략하면 train.py 가 checkpoints/seed_<seed>_window_<W>.pt 사용

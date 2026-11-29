@@ -14,7 +14,7 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.tensorboard import SummaryWriter
 
 
-from model import TransformerModel, precompute_freqs_cis, create_attention_mask, ModelConfig, FocalLoss
+from model import TransformerModel, precompute_freqs_cis, create_attention_mask, ModelConfig, FocalLoss, load_config
 from evaluate import (
     append_metrics_log,
     build_run_log_record,
@@ -33,8 +33,6 @@ from preprocessing import (
     sample_decision_bars,
     valid_sample_mask,
 )
-config = ModelConfig()
-
 def collate_fn_global(batch, config):
     """Stack dataset items. Items are (h, d, y_price, y_signal, y_change[, close_window])."""
     columns = list(zip(*batch))
@@ -279,12 +277,6 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             )
 
             mapped_signals = labels['signal'] + 1
-            # signal_loss = F.cross_entropy(
-            #     out_signal,
-            #     mapped_signals.view(-1).long(),
-            #     reduction='mean',
-            #     weight=class_weights
-            # )
             signal_loss = signal_loss_fn(out_signal, mapped_signals.view(-1).long())
             change_loss = F.mse_loss(
                 out_change.view(-1),
@@ -292,7 +284,6 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
                 reduction='mean'
             )
 
-            # print(f"Batch {i+1}/{len(train_dataloader)}, Price Loss: {price_loss.item():.6f}, Signal Loss: {signal_loss.item():.6f}, Change Loss: {change_loss.item():.6f}")
             loss = config.loss_weights[0] * price_loss + config.loss_weights[1] * signal_loss + config.loss_weights[2] * change_loss
             loss.backward()
             epoch_loss += loss.item()
@@ -337,10 +328,6 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             if earning_rate is not None:
                 writer.add_scalar('Earning Rate/validation', earning_rate, epoch+1)
                 writer.add_scalar('F1 Score/validation', f1_value, epoch+1)
-
-        # if config.learning_rate / 50 > optimizer.param_groups[0]['lr']:
-        #     print("Learning rate is too low, stopping training.")
-        #     break
 
         epochEndTime = time.time()
         print(f"Epoch {epoch+1}/{config.epoch}, train Loss: {avg_loss:.6f} completed in {epochEndTime - epochStartTime:.2f} seconds")
@@ -470,64 +457,84 @@ def validate_model(model, dataloader, freqs_cis, config, split_name="val", train
 
     return running_loss, running_accuracy, running_accuracy_ud, accuracies, error_ratios, error_trends, earning_rate, f1_value
 
-if __name__ == "__main__":
-    start = time.time()
-    trainfilenames = [
-        # "data/testh.csv",
-        "data/QQQ_1h_2023-08-03_2025-08-01.csv",
-        # "data/test.csv",
-        "data/QQQ_1d_2020-01-01_2025-08-01.csv"
-    ]
+def set_seed(seed):
+    import random
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
-    datafiles = [
-        "data/GOOGL_1h_2023-08-15_2025-08-14.csv",
-        "data/AAPL_1h_2023-08-15_2025-08-14.csv",
-        "data/TQQQ_1h_2023-08-15_2025-08-14.csv",
-    ]
+
+def parse_args(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Train the chart Transformer. Defaults: ModelConfig; overrides: --config file, then flags.")
+    parser.add_argument("--data", nargs="+", required=True,
+                        help="hourly CSV path(s). chronological mode: each file is split by time; "
+                             "cross_symbol mode: exactly 3 files [train, valid, test]")
+    parser.add_argument("--config", default=None, help="config file (.toml/.json), e.g. configs/default.toml")
+    parser.add_argument("--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE",
+                        help="override any ModelConfig field (VALUE parsed as JSON, else string); repeatable")
+    parser.add_argument("--epoch", type=int, default=None)
+    parser.add_argument("--device", default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--checkpoint-path", default=None)
+    parser.add_argument("--log-dir", default=None, help="TensorBoard dir (default logs/seed_<seed>/window_<W>/)")
+    parser.add_argument("--performance-file", default="runs/performance.txt")
+    return parser.parse_args(argv)
+
+
+def config_from_args(args):
+    """Priority: ModelConfig defaults < --config file < --set < dedicated flags."""
+    overrides = {}
+    for item in args.overrides:
+        key, sep, raw = item.partition("=")
+        if not sep:
+            raise ValueError(f"--set expects KEY=VALUE, got {item!r}")
+        try:
+            overrides[key.strip()] = json.loads(raw)
+        except json.JSONDecodeError:
+            overrides[key.strip()] = raw
+    for key in ("epoch", "device", "seed", "checkpoint_path"):
+        if getattr(args, key) is not None:
+            overrides[key] = getattr(args, key)
+    return load_config(args.config, overrides)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    config = config_from_args(args)
+    print(f"Config: {config}")
+
+    writer = SummaryWriter(log_dir=args.log_dir or f"logs/seed_{config.seed}/window_{config.window_size}/")
+    if config.seed:
+        set_seed(config.seed)
+    if config.checkpoint_path is None:
+        config.checkpoint_path = f"checkpoints/seed_{config.seed}_window_{config.window_size}.pt"
 
     print("Start reading data")
-
-    writer = SummaryWriter(log_dir="logs/seed_" + str(config.seed) + "/window_" + str(config.window_size) + "/")
-
-    if config.seed:
-        def setSeed(seed):
-            import random
-            random.seed(seed)
-            np.random.seed(seed)
-            torch.manual_seed(seed)
-            torch.cuda.manual_seed_all(seed)
-            torch.backends.cudnn.deterministic = True
-            torch.backends.cudnn.benchmark = False
-        setSeed(config.seed)
-
-    if config.checkpoint_path is None:
-        config.checkpoint_path = "checkpoints/seed_" + str(config.seed) + "_window_" + str(config.window_size) + ".pt"
-
     train_dataloader, validation_dataloader, test_dataloader = load_multiscale_stock_data(
-        hourly_paths=datafiles,
-        daily_paths=[None, None, None],  # daily data can be None
-        config=config
-    )
-
+        hourly_paths=args.data, config=config)
     print("Data loaded successfully")
 
     model = TransformerModel(config)
     model.to(config.device)
     model.train()
-    trained_model, trainLossHistory, validationLossHistory, validationAccuracyHistory, elapsedTime = train_model(
-        model, train_dataloader, validation_dataloader, test_dataloader, config, writer
-    )
-
+    _, train_hist, val_hist, val_acc_hist, elapsed = train_model(
+        model, train_dataloader, validation_dataloader, test_dataloader, config, writer)
     writer.close()
 
-    with open("performance.txt", "a") as f:
-        f.write("model config: ")
-        f.write(str(config) + "\n")
-        f.write("train loss history: " + str(trainLossHistory) + "\n")
-        f.write("validation loss history: " + str(validationLossHistory) + "\n")
-        f.write("best validation loss: " + str(min([loss for loss in validationLossHistory if loss is not None])) + "\n")
-        f.write("validation accuracy history: " + str(validationAccuracyHistory) + "\n")
-        f.write("best validation accuracy: " + str(max([acc for acc in validationAccuracyHistory if acc is not None])) + "\n")
-        f.write(f"training time: {elapsedTime:.2f} seconds\n")
+    if args.performance_file:
+        os.makedirs(os.path.dirname(args.performance_file) or ".", exist_ok=True)
+        with open(args.performance_file, "a", encoding="utf-8") as f:
+            f.write(f"model config: {config}\n")
+            f.write(f"train loss history: {train_hist}\n")
+            f.write(f"validation loss history: {val_hist}\n")
+            f.write(f"validation accuracy history: {val_acc_hist}\n")
+            f.write(f"training time: {elapsed:.2f} seconds\n")
 
-    print("Performance saved to performance.txt")
+
+if __name__ == "__main__":
+    main()

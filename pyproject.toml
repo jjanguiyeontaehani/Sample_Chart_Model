@@ -1,7 +1,34 @@
 [project]
 name = "sample-chart-model"
 version = "0.1.0"
-description = "Add your description here"
+description = "Transformer that predicts multi-horizon log returns, buy/sell signal and triple-barrier outcome from 1h charts"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+# 최소 버전 = 테스트를 실행한 버전(torch 2.15.0+cpu, numpy 2.5.5, pandas 3.1.1, ...).
+dependencies = [
+    "torch>=2.15.0",
+    "numpy>=2.5.5",
+    "pandas>=3.1.1",
+    "scikit-learn>=1.9.1",
+    "tensorboard>=2.21.0",
+]
+
+[project.optional-dependencies]
+# 테스트: uv pip install -r pyproject.toml --extra dev
+dev = ["pytest>=9.2.0"]
+# parse_chart.ipynb (CSV 생성/라벨 탐색)에만 필요
+notebook = ["yfinance", "matplotlib", "jupyter"]
+
+# 코드는 설치되는 패키지가 아니라 model/ 안의 모듈이다. 의존성만 설치한다:
+#   uv pip install -r pyproject.toml --extra dev
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+# 저장소 루트에서 `python -m pytest` 로 실행. model/ 을 import 경로에 둔다.
+testpaths = ["tests"]
+pythonpath = ["model"]
+addopts = "-q -ra"
+markers = [
+    "slow: 오래 걸리는 테스트(기본 스위트에는 없음). `-m 'not slow'` 로 제외",
+]
