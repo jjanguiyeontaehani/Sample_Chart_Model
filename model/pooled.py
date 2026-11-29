@@ -3,8 +3,8 @@
 * ``UNIVERSE``: the original 4 symbols + 51 liquid US large caps across sectors + 9 major ETFs, all with Alpaca SIP
   1h history since 2016-01 (``python -m data.fetch_alpaca --symbols ... --out data/alpaca``, adjustment=all,
   09:30-anchored bars). Excluded on purpose: dual-class/dotted tickers (BRK.B), and names with a ticker change or a
-  listing after 2016 (e.g. FB->META is kept only because Alpaca serves the full history under META; checked by
-  ``quality_report``).
+  listing after 2016 (e.g. FB->META is kept only because Alpaca serves the full history under META; checked by the quality
+  table returned by ``align_universe`` / ``python scripts/pooled_exp.py quality``).
 * ``align_universe``: puts every symbol on one bar grid (the reference symbol's bars). A missing bar on the grid is
   filled with a flat bar at the previous close (zero return, zero volume) and counted; bars not on the grid are
   dropped and counted. Symbols starting more than ``max_late_days`` after the grid start, or with too many missing

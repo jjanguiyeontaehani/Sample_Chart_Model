@@ -13,10 +13,12 @@ with the new one, and costs are charged on |new - old| at the open.
 Forecasters (same overlay rules for all, so a gain can be attributed to the forecast):
   ewma : log-vol of an EWMA (half-life 35 bars) of squared 1h returns, scaled by sqrt(h)
   har  : HAR-RV (log RV over 7/35/147 bars) + time-of-day dummies, linear regression on train
+  harx : log-HAR + the same exogenous columns as hgb (OLS); harx_lvl: HAR-X on variance levels
   hgb  : HistGradientBoosting on base + exogenous features (data/exog.py), one model per horizon, pooled symbols
+  ens  : mean of the hgb and harx log-RV forecasts
 
 Opt-in additions (defaults above unchanged): harnet / harnet_x (model/harnet.py: OLS-initialised HAR(-X) + residual
-net, QLIKE loss, early stopping on val), ens2 (mean of configurable members, default harnet_x + harx), per-symbol
+net, MSE loss by default (QLIKE optional), early stopping on val), ens2 (mean of configurable members, default harnet_x + harx), per-symbol
 target / feature normalisation (``target_norm`` / ``feat_norm``) and cross-sectional commonality features
 (``commonality=True``) for pooled multi-symbol training (see model/pooled.py).
 """

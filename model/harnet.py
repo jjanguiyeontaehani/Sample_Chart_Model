@@ -10,8 +10,9 @@
 * ``arch='mlp'``: g = MLP(z_lin). ``arch='tcn'``: g = MLP([z_lin, TCN(seq)]) where ``seq`` = the last ``n_seq``
   per-bar log|r| values (oldest first) through a dilated causal conv stack (kernel 2, dilations 1, 2, 4, ...),
   as in HAR-Net (Reisenhofer et al. 2022).
-* Loss: QLIKE on variances, ``rv2 / f2 - log(rv2 / f2) - 1`` with ``f2 = exp(2 p)`` (default) or MSE on log-vol.
-  Early stopping on the validation QLIKE (MSE for ``loss='mse'``); the best epoch's weights are kept.
+* Loss: MSE on log-vol (default, ``loss='mse'``) or QLIKE on variances, ``rv2 / f2 - log(rv2 / f2) - 1`` with
+  ``f2 = exp(2 p)`` (``loss='qlike'``; it was worse on val, so it is opt-in). Early stopping on the validation loss
+  of the same kind (or ``stop_metric``); the best epoch's weights are kept.
 * Scaling uses training rows only. Optional per-row affine target map ``p = off + scl * out`` (per-symbol target
   normalisation in ``risk.VolForecaster``); the OLS init is then fitted on the normalised target.
 * GPU if available, CPU fallback. The fitted object is converted to plain numpy (``to_state``) for pickling, so
