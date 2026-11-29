@@ -43,8 +43,20 @@ class ModelConfig:
     pad_token_id: float = 0.0
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
     seed: int = 218
+    # P1 evaluation & chronological split settings
+    split_mode: str = "chronological"  # "chronological" (default) or "cross_symbol"
+    split_ratios: tuple = (0.7, 0.15, 0.15)  # (train, val, test) for chronological split
+    split_date_cutoffs: tuple = None  # optional (val_start_date, test_start_date); overrides split_ratios
+    barrier_horizon: int = 15  # triple-barrier label horizon (bars) included in purge gap
+    embargo_bars: int = 0  # extra embargo bars on top of mandatory purge gap
+    transaction_cost: float = 0.0005  # per-trade (one-way) transaction cost for backtest (0.05%)
+    metrics_log_path: str = "runs/metrics.jsonl"  # structured JSONL run log (None to disable)
 
     def __post_init__(self):
+        if self.split_mode not in ("chronological", "cross_symbol"):
+            raise ValueError(
+                f"split_mode must be 'chronological' or 'cross_symbol', got {self.split_mode!r}"
+            )
         self.all_cols = self.feature_cols.copy()
         for col in self.target_cols:
             if col not in self.all_cols:

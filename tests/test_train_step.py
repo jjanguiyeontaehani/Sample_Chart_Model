@@ -8,14 +8,17 @@ from model import TransformerModel
 def make_batches(config, n_batches=3, batch_size=4):
     n_out = max(config.future_offset)
     batches = []
-    for _ in range(n_batches):
+    signals_cycle = [-1.0, 0.0, 1.0]
+    for b in range(n_batches):
         items = [
             (
                 torch.rand(config.window_size, config.input_size) + 0.5,
                 torch.empty(0, config.input_size),
                 torch.rand(n_out) * 0.2 + 0.9,
+                torch.tensor([signals_cycle[(b * batch_size + k) % 3]], dtype=torch.float32),
+                torch.rand(1) * 0.2 - 0.1,
             )
-            for _ in range(batch_size)
+            for k in range(batch_size)
         ]
         batches.append(train.collate_fn_global(items, config))
     return batches

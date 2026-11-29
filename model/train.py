@@ -9,15 +9,21 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import ConcatDataset, Dataset, DataLoader
 from functools import partial
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.tensorboard import SummaryWriter
-from sklearn.metrics import precision_recall_fscore_support, f1_score, confusion_matrix
 
 
 from model import TransformerModel, precompute_freqs_cis, create_attention_mask, ModelConfig, FocalLoss
+from evaluate import (
+    append_metrics_log,
+    build_run_log_record,
+    compute_chronological_splits,
+    compute_cumulative_return_with_position,
+    evaluate_model,
+)
 config = ModelConfig()
 
 def collate_fn_global(batch, config):
@@ -47,7 +53,7 @@ def collate_fn_global(batch, config):
     }
 
 class PreprocessedMultiScaleStockDataset(Dataset):
-    def __init__(self, hourly_path, daily_path, config):
+    def __init__(self, hourly_path, daily_path, config, symbol=None, bar_offset=0):
         self.config = config
         self.all_cols = config.all_cols
         self.feature_cols = config.feature_cols
@@ -57,6 +63,8 @@ class PreprocessedMultiScaleStockDataset(Dataset):
         self.future_offset = config.future_offset
         self.hourly_path = hourly_path
         self.daily_path = daily_path
+        self.symbol = symbol
+        self.bar_offset = int(bar_offset)
 
         self.hourly_np = np.load(hourly_path, mmap_mode='r')
         if daily_path and os.path.exists(daily_path):
@@ -72,6 +80,11 @@ class PreprocessedMultiScaleStockDataset(Dataset):
              self.daily_index = None
 
         self.samples = self._build_samples()
+
+    def get_sample_bar_indices(self, idx):
+        """Return global raw-bar index arrays (input_window_indices, future_target_indices)."""
+        h_indices, _, future_indices = self.samples[idx]
+        return h_indices + self.bar_offset, future_indices + self.bar_offset
 
     def _build_samples(self):
         samples = []
@@ -117,8 +130,8 @@ class PreprocessedMultiScaleStockDataset(Dataset):
         else:
             d_data = np.empty((0, len(self.feature_cols)), dtype=np.float32)
 
-        h_data_tensor = torch.from_numpy(h_data)
-        d_data_tensor = torch.from_numpy(d_data)
+        h_data_tensor = torch.from_numpy(np.asarray(h_data, dtype=np.float32))
+        d_data_tensor = torch.from_numpy(np.asarray(d_data, dtype=np.float32))
         
         norm_val = h_data_tensor[-1, self.target_val_idx].item()
         
@@ -142,100 +155,190 @@ class PreprocessedMultiScaleStockDataset(Dataset):
 
         return h_data_tensor, d_data_tensor, target_price, target_signal, target_change
     
-def load_multiscale_stock_data(hourly_paths, daily_paths, config):
+def load_multiscale_stock_data(hourly_paths, daily_paths=None, config=None, preprocessed_dir='preprocessed_data'):
+    if config is None:
+        config = ModelConfig()
+    if daily_paths is None:
+        daily_paths = [None] * len(hourly_paths)
+
     def read_file(path):
         if path is None:
             return []
         with open(path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
-
             all_cols = config.all_cols
-
             return [
                 [row['Date']] + [float(row[col]) for col in all_cols]
                 for row in reader if all(row[col] != '' for col in all_cols)
             ]
 
-    def process_fn(hourly_data, daily_data, split):
-        def get_stock_area(hourly_data, period):
-            closes = [row[config.feature_cols.index(config.target_cols[0])] for row in hourly_data]
-            returns = [math.log(closes[i] / closes[i-1]) for i in range(1, len(closes))]
-            max_vol = -1
-            max_start = 0
-            for start in range(len(returns) - period + 1):
-                window = returns[start:start+period]
-                mean = sum(window) / period
-                variance = sum((x - mean) ** 2 for x in window) / period
-                std = math.sqrt(variance)
-                if std > max_vol:
-                    max_vol = std
-                    max_start = start
-            print(f"extracting {split} data from {hourly_data[max_start][0]} to {hourly_data[max_start+period][0]}")
-            return hourly_data[max_start:max_start+period+1]
-        
-        if config.val_clip_range > 0:
-            hourly_data = get_stock_area(hourly_data, config.val_clip_range)
-        return hourly_data, daily_data
+    def get_stock_area(hourly_data, period, split):
+        # row[0] is 'Date', so feature/target columns are offset by +1.
+        close_col_idx = config.all_cols.index(config.target_cols[0]) + 1
+        closes = [row[close_col_idx] for row in hourly_data]
+        returns = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))]
+        max_vol = -1.0
+        max_start = 0
+        for start in range(len(returns) - period + 1):
+            window = returns[start:start + period]
+            mean = sum(window) / period
+            variance = sum((x - mean) ** 2 for x in window) / period
+            std = math.sqrt(variance)
+            if std > max_vol:
+                max_vol = std
+                max_start = start
+        print(f"extracting {split} data from {hourly_data[max_start][0]} to {hourly_data[max_start + period][0]}")
+        return hourly_data[max_start:max_start + period + 1], max_start
 
-    preprocessed_dir = 'preprocessed_data'
+    def rows_to_sorted_np(rows, all_cols_manual):
+        if not rows:
+            return np.empty((0, len(all_cols_manual) + 1), dtype=np.float64)
+        df = pd.DataFrame(rows, columns=['Date'] + all_cols_manual)
+        dt = pd.to_datetime(df['Date'])
+        df['Date'] = ((dt - pd.Timestamp("1970-01-01")) / pd.Timedelta("1s")).to_numpy(dtype=np.float64)
+        return df.sort_values(by='Date').to_numpy(dtype=np.float64)
+
     os.makedirs(preprocessed_dir, exist_ok=True)
-    
-    dataloaders = []
     all_cols_manual = config.feature_cols.copy()
     for col in config.target_cols:
         if col not in all_cols_manual:
             all_cols_manual.append(col)
 
+    collator = partial(collate_fn_global, config=config)
+    pin_mem = config.device != 'cpu'
+    split_mode = getattr(config, 'split_mode', 'chronological')
 
-    for i, (h_path, d_path) in enumerate(zip(hourly_paths, daily_paths)):
-        split = ['train', 'valid', 'test'][i]
-        
-        hourly_npy_path = os.path.join(preprocessed_dir, f'{split}_hourly.npy')
-        daily_npy_path = os.path.join(preprocessed_dir, f'{split}_daily.npy')
+    if split_mode == 'chronological':
+        split_datasets = {'train': [], 'valid': [], 'test': []}
+        for sym_idx, (h_path, d_path) in enumerate(zip(hourly_paths, daily_paths)):
+            sym_name = (
+                os.path.splitext(os.path.basename(h_path))[0]
+                if h_path is not None
+                else f"symbol_{sym_idx}"
+            )
+            print(f"Preprocessing {sym_name} (chronological split)...")
+            hourly_rows = read_file(h_path)
+            daily_rows = read_file(d_path)
 
+            hourly_np = rows_to_sorted_np(hourly_rows, all_cols_manual)
+            daily_np = rows_to_sorted_np(daily_rows, all_cols_manual) if daily_rows else None
 
-        print(f"Preprocessing {split} data...")
-        
-        hourly_data_list = read_file(h_path)
-        daily_data_list = read_file(d_path)
+            spec = compute_chronological_splits(
+                n_bars=len(hourly_np),
+                window_size=config.window_size,
+                future_offset=config.future_offset,
+                barrier_horizon=getattr(config, 'barrier_horizon', 15),
+                embargo_bars=getattr(config, 'embargo_bars', 0),
+                split_ratios=getattr(config, 'split_ratios', (0.7, 0.15, 0.15)),
+                timestamps=hourly_np[:, 0],
+                date_cutoffs=getattr(config, 'split_date_cutoffs', None),
+            )
 
-        if i > 0: # i=0 is training data, no clip needed
-            hourly_data_list, daily_data_list = process_fn(hourly_data_list, daily_data_list, split)
-            
-        if hourly_data_list:
-            hourly_df = pd.DataFrame(hourly_data_list, columns=['Date'] + all_cols_manual)
-            hourly_df['Date'] = pd.to_datetime(hourly_df['Date']).astype(int) / 10**9 # Convert to UNIX timestamp (float)
-            hourly_np = hourly_df.sort_values(by='Date').to_numpy(dtype=np.float32)
-        else:
-            hourly_np = np.empty((0, len(all_cols_manual)), dtype=np.float32)
+            slices = {
+                'train': spec.train_slice,
+                'valid': spec.val_slice,
+                'test': spec.test_slice,
+            }
 
-        if daily_data_list:
-            daily_df = pd.DataFrame(daily_data_list, columns=['Date'] + all_cols_manual)
-            daily_df['Date'] = pd.to_datetime(daily_df['Date']).astype(int) / 10**9
-            daily_np = daily_df.sort_values(by='Date').to_numpy(dtype=np.float32)
-        else:
-            daily_np = None
-        
-        np.save(hourly_npy_path, hourly_np)
-        if daily_np is not None:
-            np.save(daily_npy_path, daily_np)
-        
-        dataset = PreprocessedMultiScaleStockDataset(hourly_npy_path, daily_npy_path, config)
-        
-        collator = partial(collate_fn_global, config=config)
-        
-        dl = DataLoader(
-            dataset,
-            batch_size=config.batch_size,
-            shuffle=False,
-            collate_fn=collator,
-            pin_memory=True,
-            # num_workers=4
-        )
-        dataloaders.append(dl)
+            for split, slc in slices.items():
+                split_hourly = hourly_np[slc]
+                bar_offset = slc.start
+                if split != 'train' and config.val_clip_range > 0 and len(split_hourly) > config.val_clip_range + 1:
+                    close_idx_np = config.all_cols.index(config.target_cols[0]) + 1
+                    closes = split_hourly[:, close_idx_np]
+                    log_rets = np.log(closes[1:] / closes[:-1])
+                    period = config.val_clip_range
+                    best_std = -1.0
+                    best_start = 0
+                    for start in range(len(log_rets) - period + 1):
+                        std = float(np.std(log_rets[start:start + period]))
+                        if std > best_std:
+                            best_std = std
+                            best_start = start
+                    split_hourly = split_hourly[best_start:best_start + period + 1]
+                    bar_offset = slc.start + best_start
 
-    train_dl, valid_dl, test_dl = dataloaders
-    return train_dl, valid_dl, test_dl
+                hourly_npy_path = os.path.join(preprocessed_dir, f'{sym_name}_{split}_hourly.npy')
+                np.save(hourly_npy_path, split_hourly)
+
+                daily_npy_path = None
+                if daily_np is not None and len(split_hourly) > 0:
+                    max_ts = split_hourly[-1, 0]
+                    split_daily = daily_np[daily_np[:, 0] <= max_ts]
+                    daily_npy_path = os.path.join(preprocessed_dir, f'{sym_name}_{split}_daily.npy')
+                    np.save(daily_npy_path, split_daily)
+
+                ds = PreprocessedMultiScaleStockDataset(
+                    hourly_npy_path, daily_npy_path, config, symbol=sym_name, bar_offset=bar_offset
+                )
+                split_datasets[split].append(ds)
+
+        dataloaders = []
+        for split in ('train', 'valid', 'test'):
+            ds_list = split_datasets[split]
+            combined = ds_list[0] if len(ds_list) == 1 else ConcatDataset(ds_list)
+            dl = DataLoader(
+                combined,
+                batch_size=config.batch_size,
+                shuffle=False,
+                collate_fn=collator,
+                pin_memory=pin_mem,
+            )
+            dataloaders.append(dl)
+
+        train_dl, valid_dl, test_dl = dataloaders
+        return train_dl, valid_dl, test_dl
+
+    elif split_mode == 'cross_symbol':
+        if len(hourly_paths) != 3:
+            raise ValueError(
+                f"cross_symbol split_mode expects 3 hourly_paths [train, valid, test], got {len(hourly_paths)}"
+            )
+        dataloaders = []
+        for i, (h_path, d_path) in enumerate(zip(hourly_paths, daily_paths)):
+            split = ['train', 'valid', 'test'][i]
+            sym_name = (
+                os.path.splitext(os.path.basename(h_path))[0]
+                if h_path is not None
+                else split
+            )
+            hourly_npy_path = os.path.join(preprocessed_dir, f'{split}_hourly.npy')
+            daily_npy_path = os.path.join(preprocessed_dir, f'{split}_daily.npy')
+
+            print(f"Preprocessing {split} data (cross-symbol generalization mode: {sym_name})...")
+            hourly_data_list = read_file(h_path)
+            daily_data_list = read_file(d_path)
+
+            bar_offset = 0
+            if i > 0 and config.val_clip_range > 0:
+                hourly_data_list, bar_offset = get_stock_area(hourly_data_list, config.val_clip_range, split)
+
+            hourly_np = rows_to_sorted_np(hourly_data_list, all_cols_manual)
+            daily_np = rows_to_sorted_np(daily_data_list, all_cols_manual) if daily_data_list else None
+
+            np.save(hourly_npy_path, hourly_np)
+            if daily_np is not None:
+                np.save(daily_npy_path, daily_np)
+            else:
+                daily_npy_path = None
+
+            dataset = PreprocessedMultiScaleStockDataset(
+                hourly_npy_path, daily_npy_path, config, symbol=sym_name, bar_offset=bar_offset
+            )
+            dl = DataLoader(
+                dataset,
+                batch_size=config.batch_size,
+                shuffle=False,
+                collate_fn=collator,
+                pin_memory=pin_mem,
+            )
+            dataloaders.append(dl)
+
+        train_dl, valid_dl, test_dl = dataloaders
+        return train_dl, valid_dl, test_dl
+
+    else:
+        raise ValueError(f"Unsupported split_mode: {split_mode!r}")
 
 def train_model(model, train_dataloader, validation_dataloader, test_dataloader, config, writer=None):
     startTime = time.time()
@@ -252,10 +355,14 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
     signal_loss_fn = FocalLoss(alpha=torch.tensor(config.signal_loss_weights, dtype=torch.float32).to(config.device))
 
 
+    train_price_sum = None
+    train_price_count = 0
+
     for epoch in range(config.epoch):
         epochStartTime = time.time()
         epoch_loss = 0.0
         batch_count = 0
+        collect_train_mean = (epoch == config.epoch - 1)
 
         for i, batch in enumerate(train_dataloader):
             input = [x.to(config.device, dtype=torch.float32) for x in batch['input']]
@@ -264,6 +371,16 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             labels['signal'] = labels['signal'].to(config.device, dtype=torch.float32)
             labels['change'] = labels['change'].to(config.device, dtype=torch.float32)
             attention_mask = batch['attention_mask'].to(config.device, dtype=torch.bool)
+
+            if collect_train_mean:
+                y_p_cpu = labels['price'].detach().cpu().numpy().astype(np.float64)
+                if y_p_cpu.ndim == 1:
+                    y_p_cpu = y_p_cpu[:, None]
+                if train_price_sum is None:
+                    train_price_sum = y_p_cpu.sum(axis=0)
+                else:
+                    train_price_sum += y_p_cpu.sum(axis=0)
+                train_price_count += y_p_cpu.shape[0]
 
             # attention_mask is intentionally NOT passed (same as validate_model): every window
             # is a fixed-length slice of past bars (no padding) and targets lie strictly after
@@ -348,7 +465,41 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
     elapsedTime = time.time() - startTime
     print(f"Training completed in {elapsedTime:.2f} seconds")
 
-    test_loss, test_accuracy, test_accuracy_ud, test_accuracies, error_ratios, error_trends, earning_rate, f1_value = validate_model(model, test_dataloader, freqs_cis, config)
+    train_mean_returns = (
+        train_price_sum / float(train_price_count)
+        if train_price_sum is not None and train_price_count > 0
+        else None
+    )
+
+    val_eval = evaluate_model(
+        model,
+        validation_dataloader,
+        config,
+        freqs_cis=freqs_cis,
+        split_name="val",
+        train_mean_returns=train_mean_returns,
+        print_report=True,
+    )
+    test_eval = evaluate_model(
+        model,
+        test_dataloader,
+        config,
+        freqs_cis=freqs_cis,
+        split_name="test",
+        train_mean_returns=train_mean_returns,
+        print_report=True,
+    )
+
+    test_loss = test_eval["loss"]["total"]
+    test_legacy = test_eval["_legacy_arrays"]
+    test_accuracies = test_legacy["accuracies_pct"]
+    test_accuracy = float(test_accuracies.mean())
+    test_accuracy_ud = test_legacy["ud_accuracies_pct"]
+    error_ratios = test_legacy["error_ratios_pct"]
+    error_trends = test_legacy["error_trends_pct"]
+    earning_rate = test_eval["backtest"]["strategy_return"]
+    f1_value = test_eval["classification"]["all_classes"]["macro_f1"]
+
     print(f"Test Loss: {test_loss:.6f}, Test Accuracy: {test_accuracy:.2f}, Test Accuracy (UD): {torch.tensor(test_accuracy_ud).mean():.2f}")
     if writer:
         writer.add_scalar('Loss/test', test_loss, config.epoch)
@@ -368,157 +519,62 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         if earning_rate is not None:
             writer.add_scalar('Earning Rate/test', earning_rate, config.epoch)
             writer.add_scalar('F1 Score/test', f1_value, config.epoch)
+            writer.add_scalar(
+                'F1 Score/test_non_hold',
+                test_eval["classification"]["non_hold_only"]["macro_f1"],
+                config.epoch,
+            )
+            writer.add_scalar(
+                'Backtest/test_buy_and_hold',
+                test_eval["backtest"]["buy_and_hold_return"],
+                config.epoch,
+            )
+            for k, m in test_eval["per_offset"].items():
+                if m["skill_score"] is not None:
+                    writer.add_scalar(f'Skill Score/test_offset_{k}', m["skill_score"], config.epoch)
+
+    log_path = getattr(config, "metrics_log_path", None)
+    if log_path:
+        run_meta = {
+            "elapsed_seconds": elapsedTime,
+            "final_train_loss": avg_loss,
+            "best_val_loss": min(validationLossHistory) if validationLossHistory else None,
+        }
+        append_metrics_log(
+            build_run_log_record(val_eval, config, split_name="val", metadata=run_meta),
+            log_path=log_path,
+        )
+        append_metrics_log(
+            build_run_log_record(test_eval, config, split_name="test", metadata=run_meta),
+            log_path=log_path,
+        )
 
     return model, trainLossHistory, validationLossHistory, validationAccuracyHistory, elapsedTime
 
-def validate_model(model, dataloader, freqs_cis, config):
-    model.eval()
-    total_loss = 0.0
-    total_accuracies = torch.zeros(max(config.future_offset), device=config.device)
-    total_error_ratios = torch.zeros(max(config.future_offset), device=config.device)
-    total_error_trends = torch.zeros(max(config.future_offset), device=config.device)
-    total_ud_accuracies = torch.zeros(max(config.future_offset), device=config.device)
-    batch_count = 0
-    earning_rate = 1
-    input_target_idx = config.all_cols.index(config.target_cols[0])
-
-    inputs = []
-    all_labels = []
-    all_pred_signals = []
-
-    signal_loss_fn = FocalLoss(alpha=torch.tensor(config.signal_loss_weights, dtype=torch.float32).to(config.device))
-
-    with torch.no_grad():
-        for batch in dataloader:
-            input = [x.to(config.device) for x in batch['input']]
-            labels = batch['labels']
-            labels['price'] = labels['price'].to(config.device, dtype=torch.float32)
-            labels['signal'] = labels['signal'].to(config.device, dtype=torch.float32)
-            labels['change'] = labels['change'].to(config.device, dtype=torch.float32)
-
-            attention_mask = batch['attention_mask'].to(config.device)
-            is_positive = batch['is_positive'].to(config.device)
-
-            out_prices, out_signal, out_changes = model(input, freqs_cis=freqs_cis)
-
-            pred_signals = torch.argmax(out_signal, dim=-1).squeeze(-1) - 1
-            all_pred_signals.append(pred_signals.cpu())
-            all_labels.append(labels['signal'].cpu())
-            
-            inputs.append(input[0][:,-1,input_target_idx])
-
-            price_loss = F.mse_loss(
-                out_prices.view(-1),
-                labels['price'].view(-1),
-                reduction='mean'
-            )
-
-            mapped_signals = labels['signal'] + 1
-            signal_loss = signal_loss_fn(out_signal, mapped_signals.view(-1).long())
-            
-            change_loss = F.mse_loss(
-                out_changes.view(-1),
-                labels['change'].view(-1),
-                reduction='mean'
-            )
-
-            predicted = out_prices.squeeze(-1)
-            target = labels['price'].squeeze(-1)
-
-            error_ratio = torch.abs(predicted - target) / (target + 1e-6)
-            total_error_ratios += error_ratio.mean(dim=0)
-            
-            total_error_trends += ((predicted - target) / (target + 1e-6)).mean(dim=0)
-
-            batch_accuracies = (error_ratio < config.error_threshold).float().mean(dim=0)
-            total_accuracies += batch_accuracies
-
-            if is_positive is not None:
-                batch_ud_accuracies = (is_positive == (predicted > 1)).float().mean(dim=0)
-                total_ud_accuracies += batch_ud_accuracies
-
-            total_loss += (config.loss_weights[0] * price_loss + config.loss_weights[1] * signal_loss + config.loss_weights[2] * change_loss).item()
-            batch_count += 1
-            
-    all_labels_tensor = torch.cat(all_labels)
-    all_pred_signals_tensor = torch.cat(all_pred_signals)
-    
-    all_labels = all_labels_tensor.flatten().numpy()
-    all_pred_signals = all_pred_signals_tensor.flatten().numpy()
-
-    non_hold_mask = (all_labels != 0)
-
-    labels_for_f1 = all_labels[non_hold_mask]
-    pred_signals_for_f1 = all_pred_signals[non_hold_mask]
-
-    if len(labels_for_f1) > 0 and len(pred_signals_for_f1) > 0:
-        f1_value = f1_score(labels_for_f1, pred_signals_for_f1, average='macro', zero_division=0)
-        cm = confusion_matrix(labels_for_f1, pred_signals_for_f1, labels=[-1, 1])
-        precision, recall, f1, support = precision_recall_fscore_support(
-            labels_for_f1, pred_signals_for_f1, labels=[-1, 1], zero_division=0)
-
-    else:
-        f1_value = 0.0
-        cm = np.array([[0, 0], [0, 0]])
-        precision, recall, f1, support = np.zeros(2), np.zeros(2), np.zeros(2), np.zeros(2)
-
-    running_loss = total_loss / batch_count
-    
-    accuracies = (total_accuracies / batch_count).cpu().numpy() * 100
-    error_ratios = (total_error_ratios / batch_count).cpu().numpy() * 100
-    error_trends = (total_error_trends / batch_count).cpu().numpy() * 100
-    
-    running_accuracy_ud = (total_ud_accuracies / batch_count).cpu().numpy() * 100
-    running_accuracy = accuracies.mean()
-
-    inputs_concatenated = torch.cat(inputs)
-    out_signals_concatenated = all_pred_signals_tensor
-    
-    inputs_concatenated_list = [x.item() for x in inputs_concatenated.flatten()]
-    out_signals_concatenated_list = [x.item() for x in out_signals_concatenated.flatten()]
-
-    earning_rate = compute_cumulative_return_with_position(
-        close=inputs_concatenated_list,
-        labels=out_signals_concatenated_list,
-        horizon=config.window_size
+def validate_model(model, dataloader, freqs_cis, config, split_name="val", train_mean_returns=None, return_details=False):
+    result = evaluate_model(
+        model=model,
+        dataloader=dataloader,
+        config=config,
+        freqs_cis=freqs_cis,
+        split_name=split_name,
+        train_mean_returns=train_mean_returns,
+        print_report=True,
     )
+    if return_details:
+        return result
 
-    print("Confusion Matrix for 'Buy' and 'Sell':")
-    print(cm)
-    print(f" Sell (-1): Precision={precision[0]:.4f}, Recall={recall[0]:.4f}, F1-Score={f1[0]:.4f}, Support={support[0]}")
-    print(f" Buy (1):   Precision={precision[1]:.4f}, Recall={recall[1]:.4f}, F1-Score={f1[1]:.4f}, Support={support[1]}")
-    print(f"sell: {sum(1 for x in out_signals_concatenated_list if x == -1)} "
-          f"hold: {sum(1 for x in out_signals_concatenated_list if x == 0)} "
-          f"buy: {sum(1 for x in out_signals_concatenated_list if x == 1)}")
-    print(f"Overall F1-Score: {f1_value:.4f}")
+    legacy = result["_legacy_arrays"]
+    accuracies = legacy["accuracies_pct"]
+    error_ratios = legacy["error_ratios_pct"]
+    error_trends = legacy["error_trends_pct"]
+    running_accuracy_ud = legacy["ud_accuracies_pct"]
+    running_accuracy = float(accuracies.mean())
+    running_loss = result["loss"]["total"]
+    earning_rate = result["backtest"]["strategy_return"]
+    f1_value = result["classification"]["all_classes"]["macro_f1"]
 
     return running_loss, running_accuracy, running_accuracy_ud, accuracies, error_ratios, error_trends, earning_rate, f1_value
-
-def compute_cumulative_return_with_position(close, labels, horizon, slippage=0.0015, commission=0.0015):
-    n = len(close)
-    cumulative = 1.0
-    in_position = False
-    entry_price = 0
-    
-    for i in range(n):
-        label = labels[i]
-        
-        if not in_position and label == 1:
-            in_position = True
-            entry_price = close[i] * (1 + slippage)
-        
-        elif in_position and label == -1:
-            exit_price = close[i] * (1 - slippage)
-            ret = (exit_price - entry_price) / entry_price - commission
-            cumulative *= (1 + ret)
-            in_position = False
-            
-    if in_position:
-        exit_price = close[-1] * (1 - slippage)
-        ret = (exit_price - entry_price) / entry_price - commission
-        cumulative *= (1 + ret)
-        
-    return cumulative - 1
 
 if __name__ == "__main__":
     start = time.time()

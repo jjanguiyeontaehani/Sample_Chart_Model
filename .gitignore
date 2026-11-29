@@ -5,6 +5,7 @@ build/
 dist/
 wheels/
 logs/
+runs/
 charts/
 preprocessed_data/
 *.egg-info

@@ -26,4 +26,5 @@ def tiny_config():
         epoch=1,
         future_offset=[1, 3, 5],
         device="cpu",
+        metrics_log_path=None,
     )

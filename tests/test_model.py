@@ -11,10 +11,15 @@ def make_input(config, batch=4):
 
 def test_forward_shape(tiny_config):
     model = TransformerModel(tiny_config).eval()
-    out = model(make_input(tiny_config))
-    assert out.shape == (4, max(tiny_config.future_offset))
-    assert torch.isfinite(out).all()
-    assert (out >= 0.3).all() and (out <= 2.0).all()
+    prices, signals, changes = model(make_input(tiny_config))
+    assert prices.shape == (4, max(tiny_config.future_offset))
+    assert signals.shape == (4, 3)
+    assert changes.shape == (4,)
+    assert torch.isfinite(prices).all()
+    assert torch.isfinite(signals).all()
+    assert torch.isfinite(changes).all()
+    assert (prices >= 0.3).all() and (prices <= 2.0).all()
+    assert (changes >= -1.0).all() and (changes <= 1.0).all()
 
 
 def test_layers_are_independent(tiny_config):
@@ -35,4 +40,6 @@ def test_output_depends_on_time_order(tiny_config):
     perm = torch.randperm(tiny_config.window_size - 1)  # keep the last bar fixed
     h_perm = torch.cat([h[:, perm], h[:, -1:]], dim=1)
     with torch.no_grad():
-        assert not torch.allclose(model([h, d]), model([h_perm, d]), atol=1e-6)
+        prices_orig, _, _ = model([h, d])
+        prices_perm, _, _ = model([h_perm, d])
+        assert not torch.allclose(prices_orig, prices_perm, atol=1e-6)

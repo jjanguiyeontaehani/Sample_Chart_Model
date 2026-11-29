@@ -1,0 +1,1198 @@
+"""Reusable evaluation, chronological splitting, baselines, backtest, and JSONL logging.
+
+Usable both during training (via `train.py`) and for standalone evaluation of a
+saved checkpoint (`evaluate_checkpoint` / CLI).
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import json
+import math
+import os
+import subprocess
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from sklearn.metrics import confusion_matrix, f1_score, precision_recall_fscore_support
+from torch.utils.data import ConcatDataset
+
+from model import FocalLoss, ModelConfig, TransformerModel, precompute_freqs_cis
+
+
+# ---------------------------------------------------------------------------
+# Chronological split with purge / embargo gap
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SplitSpec:
+    """Raw-bar slices and leakage-guard metadata for one symbol's time series."""
+
+    train_slice: slice
+    val_slice: slice
+    test_slice: slice
+    purge_gap: int
+    effective_horizon: int
+    window_size: int
+    n_bars: int
+    mode: str  # "ratios" or "date_cutoffs"
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "train_range": [self.train_slice.start, self.train_slice.stop],
+            "val_range": [self.val_slice.start, self.val_slice.stop],
+            "test_range": [self.test_slice.start, self.test_slice.stop],
+            "purge_gap": self.purge_gap,
+            "effective_horizon": self.effective_horizon,
+            "window_size": self.window_size,
+            "n_bars": self.n_bars,
+            "mode": self.mode,
+        }
+
+
+def _to_unix_seconds(values: Any) -> np.ndarray:
+    """Convert timestamps (datetime-like, strings, or numeric unix seconds) to float64 seconds."""
+    arr = np.asarray(values)
+    if np.issubdtype(arr.dtype, np.number):
+        return arr.astype(np.float64)
+    dt = pd.to_datetime(arr)
+    return ((dt - pd.Timestamp("1970-01-01")) / pd.Timedelta("1s")).to_numpy(dtype=np.float64)
+
+
+def _scalar_to_unix_seconds(value: Any) -> float:
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+    ts = pd.Timestamp(value)
+    return float((ts - pd.Timestamp("1970-01-01")) / pd.Timedelta("1s"))
+
+
+def sample_bar_footprint(
+    h_start: int,
+    window_size: int,
+    future_offset: Sequence[int],
+    barrier_horizon: int = 0,
+) -> Tuple[int, int]:
+    """Return inclusive ``(min_bar_idx, max_bar_idx)`` touched by a sample starting at ``h_start``.
+
+    A sample uses:
+      - input window bars: ``[h_start, h_start + window_size - 1]``
+      - price target bars: ``[d + 1, d + max(future_offset)]`` where ``d = h_start + window_size - 1``
+      - triple-barrier label at ``d``: depends on ``[d + 1, d + barrier_horizon]``
+    """
+    max_offset = max(future_offset)
+    effective_horizon = max(max_offset, int(barrier_horizon))
+    decision_bar = h_start + window_size - 1
+    return h_start, decision_bar + effective_horizon
+
+
+def compute_chronological_splits(
+    n_bars: int,
+    window_size: int,
+    future_offset: Sequence[int],
+    barrier_horizon: int = 15,
+    embargo_bars: int = 0,
+    split_ratios: Tuple[float, float, float] = (0.7, 0.15, 0.15),
+    timestamps: Optional[Sequence[Any]] = None,
+    date_cutoffs: Optional[Tuple[Any, Any]] = None,
+) -> SplitSpec:
+    """Split a single symbol's chronologically ordered series into train / val / test.
+
+    Between adjacent raw-bar slices we insert a purge/embargo gap of
+    ``purge_gap = max(max(future_offset), barrier_horizon) + embargo_bars`` bars.
+    Because each split's dataset builds input windows strictly inside its own raw-bar
+    slice, no input window straddles a split boundary (creating a decision-bar gap of
+    at least ``purge_gap + window_size + max(future_offset)``), and no price target or
+    triple-barrier label from an earlier split can reach any bar in a later split.
+    """
+    if not future_offset or max(future_offset) <= 0:
+        raise ValueError("future_offset must contain at least one positive integer")
+    if window_size <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
+    if barrier_horizon < 0:
+        raise ValueError(f"barrier_horizon must be >= 0, got {barrier_horizon}")
+    if embargo_bars < 0:
+        raise ValueError(f"embargo_bars must be >= 0, got {embargo_bars}")
+
+    max_offset = int(max(future_offset))
+    effective_horizon = max(max_offset, int(barrier_horizon))
+    purge_gap = effective_horizon + int(embargo_bars)
+    min_bars_per_split = window_size + max_offset + 1
+
+    if date_cutoffs is not None:
+        if len(date_cutoffs) != 2:
+            raise ValueError("date_cutoffs must be a 2-tuple (val_start_date, test_start_date)")
+        if timestamps is None or len(timestamps) != n_bars:
+            raise ValueError("timestamps of length n_bars must be provided when using date_cutoffs")
+
+        ts_sec = _to_unix_seconds(timestamps)
+        if np.any(np.diff(ts_sec) < 0):
+            raise ValueError("timestamps must be sorted in non-decreasing chronological order")
+
+        val_cut = _scalar_to_unix_seconds(date_cutoffs[0])
+        test_cut = _scalar_to_unix_seconds(date_cutoffs[1])
+        if val_cut >= test_cut:
+            raise ValueError("val_start_date must be strictly earlier than test_start_date")
+
+        b1 = int(np.searchsorted(ts_sec, val_cut, side="left"))
+        b2 = int(np.searchsorted(ts_sec, test_cut, side="left"))
+
+        train_slice = slice(0, b1 - purge_gap)
+        val_slice = slice(b1, b2 - purge_gap)
+        test_slice = slice(b2, n_bars)
+        mode = "date_cutoffs"
+    else:
+        if len(split_ratios) != 3 or any(r <= 0 for r in split_ratios):
+            raise ValueError(f"split_ratios must be 3 positive numbers, got {split_ratios}")
+        total_ratio = float(sum(split_ratios))
+        r_train, r_val, _ = (r / total_ratio for r in split_ratios)
+
+        usable = n_bars - 2 * purge_gap
+        if usable < 3 * min_bars_per_split:
+            min_required = 2 * purge_gap + 3 * min_bars_per_split
+            raise ValueError(
+                f"Not enough bars ({n_bars}) for chronological split with purge_gap={purge_gap}, "
+                f"window_size={window_size}, max_offset={max_offset}; need at least {min_required} bars."
+            )
+
+        n_train = int(round(usable * r_train))
+        n_val = int(round(usable * r_val))
+        n_test = usable - n_train - n_val
+
+        train_slice = slice(0, n_train)
+        val_start = n_train + purge_gap
+        val_end = val_start + n_val
+        val_slice = slice(val_start, val_end)
+        test_start = val_end + purge_gap
+        test_slice = slice(test_start, n_bars)
+        mode = "ratios"
+
+    for name, slc in (("train", train_slice), ("val", val_slice), ("test", test_slice)):
+        length = slc.stop - slc.start
+        if slc.start < 0 or slc.stop > n_bars or length < min_bars_per_split:
+            raise ValueError(
+                f"Split '{name}' slice [{slc.start}, {slc.stop}) has {length} bars, "
+                f"which is fewer than the minimum {min_bars_per_split} bars needed for "
+                f"window_size={window_size}, max_offset={max_offset}."
+            )
+
+    spec = SplitSpec(
+        train_slice=train_slice,
+        val_slice=val_slice,
+        test_slice=test_slice,
+        purge_gap=purge_gap,
+        effective_horizon=effective_horizon,
+        window_size=window_size,
+        n_bars=n_bars,
+        mode=mode,
+    )
+    verify_split_no_leakage(spec, future_offset=future_offset, barrier_horizon=barrier_horizon)
+    return spec
+
+
+def verify_split_no_leakage(
+    spec: SplitSpec,
+    future_offset: Sequence[int],
+    barrier_horizon: int = 0,
+) -> None:
+    """Assert zero index/target/window/barrier overlap and mandatory gap enforcement."""
+    max_offset = int(max(future_offset))
+    effective_horizon = max(max_offset, int(barrier_horizon))
+
+    if spec.val_slice.start - spec.train_slice.stop < effective_horizon:
+        raise ValueError("Train/val gap is smaller than effective horizon")
+    if spec.test_slice.start - spec.val_slice.stop < effective_horizon:
+        raise ValueError("Val/test gap is smaller than effective horizon")
+
+    def _slice_sample_footprints(slc: slice) -> Tuple[int, int]:
+        n_local = slc.stop - slc.start
+        n_samples = n_local - spec.window_size - max_offset
+        if n_samples <= 0:
+            raise ValueError(f"Slice {slc} yields no samples")
+        first_min, _ = sample_bar_footprint(slc.start, spec.window_size, future_offset, barrier_horizon)
+        _, last_max = sample_bar_footprint(
+            slc.start + n_samples - 1, spec.window_size, future_offset, barrier_horizon
+        )
+        return first_min, last_max
+
+    tr_min, tr_max = _slice_sample_footprints(spec.train_slice)
+    va_min, va_max = _slice_sample_footprints(spec.val_slice)
+    te_min, te_max = _slice_sample_footprints(spec.test_slice)
+
+    if tr_max >= va_min:
+        raise ValueError(f"Train footprint [{tr_min}, {tr_max}] overlaps val start {va_min}")
+    if va_max >= te_min:
+        raise ValueError(f"Val footprint [{va_min}, {va_max}] overlaps test start {te_min}")
+
+
+# ---------------------------------------------------------------------------
+# Naive baselines & per-offset regression / directional metrics
+# ---------------------------------------------------------------------------
+
+
+def _safe_skill_score(mse_model: float, mse_naive: float) -> Optional[float]:
+    if mse_naive > 0.0:
+        return float(1.0 - mse_model / mse_naive)
+    if mse_model == 0.0:
+        return 0.0
+    return None
+
+
+def compute_window_drift_predictions(
+    close_windows: np.ndarray,
+    offsets: Sequence[int],
+) -> np.ndarray:
+    """Compute leak-free drift baseline from each sample's input close window.
+
+    Extrapolates the in-window mean 1-bar log-return ``r_bar = ln(C_t / C_{t-W+1}) / (W - 1)``
+    to normalized future price ratio ``exp(h * r_bar)`` for ``h = 1 .. max(offsets)``.
+    """
+    windows = np.asarray(close_windows, dtype=np.float64)
+    if windows.ndim != 2:
+        raise ValueError(f"close_windows must be 2D (N, W), got shape {windows.shape}")
+    n_samples, window_size = windows.shape
+    max_offset = int(max(offsets))
+    if window_size < 2 or n_samples == 0:
+        return np.ones((n_samples, max_offset), dtype=np.float64)
+
+    first_close = windows[:, 0]
+    last_close = windows[:, -1]
+    valid = (first_close > 0.0) & (last_close > 0.0) & np.isfinite(first_close) & np.isfinite(last_close)
+
+    mean_log_ret = np.zeros(n_samples, dtype=np.float64)
+    mean_log_ret[valid] = np.log(last_close[valid] / first_close[valid]) / float(window_size - 1)
+
+    steps = np.arange(1, max_offset + 1, dtype=np.float64)[None, :]
+    # Clip exponent to avoid overflow on degenerate synthetic windows
+    return np.exp(np.clip(mean_log_ret[:, None] * steps, -20.0, 20.0))
+
+
+def compute_train_mean_drift(train_targets: np.ndarray) -> np.ndarray:
+    """Compute per-step mean normalized target ratio from training targets."""
+    arr = np.asarray(train_targets, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    return np.mean(arr, axis=0)
+
+
+def compute_regression_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    offsets: Sequence[int],
+    error_threshold: float = 0.02,
+    drift_pred: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Compute per-offset and aggregate regression, naive baseline, and directional metrics.
+
+    ``y_true`` and ``y_pred`` are normalized future close ratios ``close[t+h] / close[t]``
+    of shape ``(N, max_offset)`` (or ``(N,)`` for single-offset ``[1]``).
+    Persistence baseline predicts ``1.0`` (future close == last close).
+    Directional accuracy compares ``(y_pred > 1.0)`` against ``(y_true > 1.0)``.
+    """
+    true_arr = np.asarray(y_true, dtype=np.float64)
+    pred_arr = np.asarray(y_pred, dtype=np.float64)
+    if true_arr.ndim == 1:
+        true_arr = true_arr[:, None]
+    if pred_arr.ndim == 1:
+        pred_arr = pred_arr[:, None]
+    if true_arr.shape != pred_arr.shape:
+        raise ValueError(f"y_true shape {true_arr.shape} != y_pred shape {pred_arr.shape}")
+
+    sorted_offsets = sorted(int(h) for h in offsets)
+    if not sorted_offsets or max(sorted_offsets) > true_arr.shape[1]:
+        raise ValueError(
+            f"offsets {sorted_offsets} incompatible with target width {true_arr.shape[1]}"
+        )
+
+    drift_arr: Optional[np.ndarray] = None
+    if drift_pred is not None:
+        drift_arr = np.asarray(drift_pred, dtype=np.float64)
+        if drift_arr.ndim == 1:
+            if drift_arr.shape[0] == true_arr.shape[1]:
+                drift_arr = np.broadcast_to(drift_arr[None, :], true_arr.shape)
+            else:
+                drift_arr = drift_arr[:, None]
+        if drift_arr.shape != true_arr.shape:
+            raise ValueError(f"drift_pred shape {drift_arr.shape} != y_true shape {true_arr.shape}")
+
+    n_samples = int(true_arr.shape[0])
+    per_offset: Dict[str, Dict[str, Any]] = {}
+
+    for h in sorted_offsets:
+        col = h - 1
+        t = true_arr[:, col]
+        p = pred_arr[:, col]
+
+        mse = float(np.mean((p - t) ** 2))
+        mae = float(np.mean(np.abs(p - t)))
+        rmse = float(math.sqrt(mse))
+
+        persist_mse = float(np.mean((1.0 - t) ** 2))
+        persist_mae = float(np.mean(np.abs(1.0 - t)))
+        skill = _safe_skill_score(mse, persist_mse)
+
+        true_up = t > 1.0
+        pred_up = p > 1.0
+        dir_acc = float(np.mean(pred_up == true_up))
+        always_up_acc = float(np.mean(true_up))
+        majority_acc = float(max(always_up_acc, 1.0 - always_up_acc))
+        majority_class = "up" if always_up_acc >= 0.5 else "down_or_flat"
+
+        signed_err_ratio = (p - t) / (t + 1e-6)
+        abs_err_ratio = np.abs(signed_err_ratio)
+
+        entry: Dict[str, Any] = {
+            "offset": h,
+            "mse": mse,
+            "mae": mae,
+            "rmse": rmse,
+            "persistence_mse": persist_mse,
+            "persistence_mae": persist_mae,
+            "skill_score": skill,
+            "directional_accuracy": dir_acc,
+            "always_up_accuracy": always_up_acc,
+            "majority_class_accuracy": majority_acc,
+            "majority_class": majority_class,
+            "directional_lift_vs_always_up": float(dir_acc - always_up_acc),
+            "directional_lift_vs_majority": float(dir_acc - majority_acc),
+            "threshold_accuracy": float(np.mean(abs_err_ratio < error_threshold)),
+            "mean_abs_error_ratio": float(np.mean(abs_err_ratio)),
+            "mean_signed_error_ratio": float(np.mean(signed_err_ratio)),
+        }
+
+        if drift_arr is not None:
+            d = drift_arr[:, col]
+            drift_mse = float(np.mean((d - t) ** 2))
+            drift_mae = float(np.mean(np.abs(d - t)))
+            entry["drift_mse"] = drift_mse
+            entry["drift_mae"] = drift_mae
+            entry["skill_score_vs_drift"] = _safe_skill_score(mse, drift_mse)
+
+        per_offset[str(h)] = entry
+
+    # Aggregate across configured offsets
+    sel_cols = [h - 1 for h in sorted_offsets]
+    t_sel = true_arr[:, sel_cols]
+    p_sel = pred_arr[:, sel_cols]
+
+    agg_mse = float(np.mean((p_sel - t_sel) ** 2))
+    agg_mae = float(np.mean(np.abs(p_sel - t_sel)))
+    agg_persist_mse = float(np.mean((1.0 - t_sel) ** 2))
+    agg_persist_mae = float(np.mean(np.abs(1.0 - t_sel)))
+    agg_skill = _safe_skill_score(agg_mse, agg_persist_mse)
+
+    per_offset_skills = [v["skill_score"] for v in per_offset.values() if v["skill_score"] is not None]
+    mean_offset_skill = float(np.mean(per_offset_skills)) if per_offset_skills else None
+
+    all_steps_mse = float(np.mean((pred_arr - true_arr) ** 2))
+    all_steps_mae = float(np.mean(np.abs(pred_arr - true_arr)))
+    all_steps_persist_mse = float(np.mean((1.0 - true_arr) ** 2))
+
+    aggregate: Dict[str, Any] = {
+        "n_samples": n_samples,
+        "offsets": sorted_offsets,
+        "mse": agg_mse,
+        "mae": agg_mae,
+        "rmse": float(math.sqrt(agg_mse)),
+        "persistence_mse": agg_persist_mse,
+        "persistence_mae": agg_persist_mae,
+        "skill_score": agg_skill,
+        "mean_per_offset_skill_score": mean_offset_skill,
+        "directional_accuracy": float(np.mean([v["directional_accuracy"] for v in per_offset.values()])),
+        "always_up_accuracy": float(np.mean([v["always_up_accuracy"] for v in per_offset.values()])),
+        "majority_class_accuracy": float(np.mean([v["majority_class_accuracy"] for v in per_offset.values()])),
+        "directional_lift_vs_always_up": float(
+            np.mean([v["directional_lift_vs_always_up"] for v in per_offset.values()])
+        ),
+        "directional_lift_vs_majority": float(
+            np.mean([v["directional_lift_vs_majority"] for v in per_offset.values()])
+        ),
+        "threshold_accuracy": float(np.mean([v["threshold_accuracy"] for v in per_offset.values()])),
+        "mean_abs_error_ratio": float(np.mean([v["mean_abs_error_ratio"] for v in per_offset.values()])),
+        "mean_signed_error_ratio": float(np.mean([v["mean_signed_error_ratio"] for v in per_offset.values()])),
+        "all_steps_mse": all_steps_mse,
+        "all_steps_mae": all_steps_mae,
+        "all_steps_persistence_mse": all_steps_persist_mse,
+        "all_steps_skill_score": _safe_skill_score(all_steps_mse, all_steps_persist_mse),
+    }
+
+    if drift_arr is not None:
+        d_sel = drift_arr[:, sel_cols]
+        agg_drift_mse = float(np.mean((d_sel - t_sel) ** 2))
+        agg_drift_mae = float(np.mean(np.abs(d_sel - t_sel)))
+        aggregate["drift_mse"] = agg_drift_mse
+        aggregate["drift_mae"] = agg_drift_mae
+        aggregate["skill_score_vs_drift"] = _safe_skill_score(agg_mse, agg_drift_mse)
+
+    return {
+        "per_offset": per_offset,
+        "aggregate": aggregate,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3-class (including hold) + non-hold-only classification metrics
+# ---------------------------------------------------------------------------
+
+
+def compute_classification_metrics(
+    y_true: Sequence[int],
+    y_pred: Sequence[int],
+) -> Dict[str, Any]:
+    """Compute full 3-class (-1, 0, 1) metrics and clearly labelled non-hold-only metrics."""
+    true_arr = np.asarray(y_true, dtype=np.int64).reshape(-1)
+    pred_arr = np.asarray(y_pred, dtype=np.int64).reshape(-1)
+    if true_arr.shape != pred_arr.shape:
+        raise ValueError(f"y_true shape {true_arr.shape} != y_pred shape {pred_arr.shape}")
+
+    labels_3 = [-1, 0, 1]
+    names_3 = ["sell", "hold", "buy"]
+
+    if len(true_arr) > 0:
+        macro_f1_3 = float(f1_score(true_arr, pred_arr, labels=labels_3, average="macro", zero_division=0))
+        weighted_f1_3 = float(f1_score(true_arr, pred_arr, labels=labels_3, average="weighted", zero_division=0))
+        acc_3 = float(np.mean(true_arr == pred_arr))
+        cm_3 = confusion_matrix(true_arr, pred_arr, labels=labels_3).tolist()
+        p3, r3, f3, s3 = precision_recall_fscore_support(
+            true_arr, pred_arr, labels=labels_3, zero_division=0
+        )
+    else:
+        macro_f1_3 = 0.0
+        weighted_f1_3 = 0.0
+        acc_3 = 0.0
+        cm_3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+        p3 = r3 = f3 = np.zeros(3)
+        s3 = np.zeros(3, dtype=np.int64)
+
+    per_class_3 = {
+        name: {
+            "label": lbl,
+            "precision": float(p3[i]),
+            "recall": float(r3[i]),
+            "f1": float(f3[i]),
+            "support": int(s3[i]),
+        }
+        for i, (lbl, name) in enumerate(zip(labels_3, names_3))
+    }
+
+    true_counts = {name: int(np.sum(true_arr == lbl)) for lbl, name in zip(labels_3, names_3)}
+    pred_counts = {name: int(np.sum(pred_arr == lbl)) for lbl, name in zip(labels_3, names_3)}
+
+    # Non-hold-only variant (kept for comparison with legacy evaluation, clearly labelled)
+    non_hold_mask = true_arr != 0
+    true_nh = true_arr[non_hold_mask]
+    pred_nh = pred_arr[non_hold_mask]
+    labels_2 = [-1, 1]
+    names_2 = ["sell", "buy"]
+
+    if len(true_nh) > 0:
+        macro_f1_nh = float(f1_score(true_nh, pred_nh, labels=labels_2, average="macro", zero_division=0))
+        cm_nh = confusion_matrix(true_nh, pred_nh, labels=labels_2).tolist()
+        p2, r2, f2, s2 = precision_recall_fscore_support(
+            true_nh, pred_nh, labels=labels_2, zero_division=0
+        )
+        predicted_hold_on_nh = int(np.sum(pred_nh == 0))
+    else:
+        macro_f1_nh = 0.0
+        cm_nh = [[0, 0], [0, 0]]
+        p2 = r2 = f2 = np.zeros(2)
+        s2 = np.zeros(2, dtype=np.int64)
+        predicted_hold_on_nh = 0
+
+    per_class_nh = {
+        name: {
+            "label": lbl,
+            "precision": float(p2[i]),
+            "recall": float(r2[i]),
+            "f1": float(f2[i]),
+            "support": int(s2[i]),
+        }
+        for i, (lbl, name) in enumerate(zip(labels_2, names_2))
+    }
+
+    return {
+        "all_classes": {
+            "labels": labels_3,
+            "class_names": names_3,
+            "accuracy": acc_3,
+            "macro_f1": macro_f1_3,
+            "weighted_f1": weighted_f1_3,
+            "per_class": per_class_3,
+            "confusion_matrix": cm_3,
+            "true_counts": true_counts,
+            "pred_counts": pred_counts,
+        },
+        "non_hold_only": {
+            "description": "Restricted to samples with ground-truth label != 0 (excludes hold true labels)",
+            "labels": labels_2,
+            "class_names": names_2,
+            "n_samples": int(len(true_nh)),
+            "macro_f1": macro_f1_nh,
+            "per_class": per_class_nh,
+            "confusion_matrix": cm_nh,
+            "predicted_hold_on_non_hold": predicted_hold_on_nh,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Backtest vs buy-and-hold with transaction cost
+# ---------------------------------------------------------------------------
+
+
+def compute_backtest_metrics(
+    close: Sequence[float],
+    signals: Sequence[int],
+    transaction_cost: float = 0.0005,
+    slippage: float = 0.0,
+    commission: float = 0.0,
+) -> Dict[str, Any]:
+    """Simulate long-only position backtest alongside buy-and-hold on the same period.
+
+    ``transaction_cost`` is applied per trade leg (default 0.0005 = 0.05% per trade,
+    i.e. on entry and on exit). ``slippage`` and ``commission`` remain supported for
+    compatibility with earlier experiments.
+    """
+    closes = [float(c) for c in close]
+    sigs = [int(s) for s in signals]
+    n = len(closes)
+    if n != len(sigs):
+        raise ValueError(f"close length {n} != signals length {len(sigs)}")
+
+    if n == 0:
+        return {
+            "strategy_return": 0.0,
+            "buy_and_hold_return": 0.0,
+            "buy_and_hold_gross_return": 0.0,
+            "excess_return_vs_buy_and_hold": 0.0,
+            "num_trades": 0,
+            "transaction_cost": float(transaction_cost),
+            "slippage": float(slippage),
+            "commission": float(commission),
+            "n_bars": 0,
+        }
+
+    leg_cost = float(slippage) + float(transaction_cost)
+    cumulative = 1.0
+    in_position = False
+    entry_price = 0.0
+    num_trades = 0
+
+    for i in range(n):
+        sig = sigs[i]
+        if not in_position and sig == 1:
+            in_position = True
+            entry_price = closes[i] * (1.0 + leg_cost)
+        elif in_position and sig == -1:
+            exit_price = closes[i] * (1.0 - leg_cost)
+            ret = (exit_price - entry_price) / entry_price - float(commission)
+            cumulative *= 1.0 + ret
+            in_position = False
+            num_trades += 1
+
+    if in_position:
+        exit_price = closes[-1] * (1.0 - leg_cost)
+        ret = (exit_price - entry_price) / entry_price - float(commission)
+        cumulative *= 1.0 + ret
+        num_trades += 1
+
+    strategy_return = float(cumulative - 1.0)
+
+    if n >= 2 and closes[0] > 0.0:
+        bh_gross = float(closes[-1] / closes[0] - 1.0)
+        bh_entry = closes[0] * (1.0 + leg_cost)
+        bh_exit = closes[-1] * (1.0 - leg_cost)
+        bh_net = float((bh_exit - bh_entry) / bh_entry - float(commission))
+    else:
+        bh_gross = 0.0
+        bh_net = 0.0
+
+    return {
+        "strategy_return": strategy_return,
+        "buy_and_hold_return": bh_net,
+        "buy_and_hold_gross_return": bh_gross,
+        "excess_return_vs_buy_and_hold": float(strategy_return - bh_net),
+        "num_trades": int(num_trades),
+        "transaction_cost": float(transaction_cost),
+        "slippage": float(slippage),
+        "commission": float(commission),
+        "n_bars": int(n),
+    }
+
+
+def compute_cumulative_return_with_position(
+    close: Sequence[float],
+    labels: Sequence[int],
+    horizon: Optional[int] = None,
+    slippage: float = 0.0,
+    commission: float = 0.0,
+    transaction_cost: float = 0.0005,
+) -> float:
+    """Backward-compatible helper returning strategy cumulative return."""
+    _ = horizon
+    return compute_backtest_metrics(
+        close=close,
+        signals=labels,
+        transaction_cost=transaction_cost,
+        slippage=slippage,
+        commission=commission,
+    )["strategy_return"]
+
+
+# ---------------------------------------------------------------------------
+# Reusable model evaluation
+# ---------------------------------------------------------------------------
+
+
+def _extract_symbol_segments(dataloader: Any, total_samples: int) -> Optional[List[Tuple[str, int, int]]]:
+    """If dataloader iterates sequentially over a ConcatDataset of named symbols, return slice spans."""
+    dataset = getattr(dataloader, "dataset", None)
+    if not isinstance(dataset, ConcatDataset):
+        return None
+
+    segments: List[Tuple[str, int, int]] = []
+    offset = 0
+    for idx, sub in enumerate(dataset.datasets):
+        n = len(sub)
+        sym = getattr(sub, "symbol", None) or f"symbol_{idx}"
+        segments.append((str(sym), offset, offset + n))
+        offset += n
+
+    if offset != total_samples:
+        return None
+    return segments
+
+
+def evaluate_model(
+    model: torch.nn.Module,
+    dataloader: Any,
+    config: ModelConfig,
+    freqs_cis: Optional[torch.Tensor] = None,
+    split_name: str = "eval",
+    train_mean_returns: Optional[np.ndarray] = None,
+    print_report: bool = True,
+) -> Dict[str, Any]:
+    """Run full evaluation of ``model`` on ``dataloader``.
+
+    Computes loss, per-offset & aggregate regression metrics vs persistence & drift
+    baselines, directional accuracy vs always-up & majority-class baselines, full
+    3-class & non-hold classification metrics, and backtest vs buy-and-hold.
+    """
+    model.eval()
+    device = config.device
+    if freqs_cis is None:
+        freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=device)
+
+    input_target_idx = config.all_cols.index(config.target_cols[0])
+    signal_loss_fn = FocalLoss(
+        alpha=torch.tensor(config.signal_loss_weights, dtype=torch.float32, device=device)
+    )
+
+    pred_prices_list: List[np.ndarray] = []
+    true_prices_list: List[np.ndarray] = []
+    pred_signals_list: List[np.ndarray] = []
+    true_signals_list: List[np.ndarray] = []
+    pred_changes_list: List[np.ndarray] = []
+    true_changes_list: List[np.ndarray] = []
+    close_windows_list: List[np.ndarray] = []
+
+    weighted_total_loss = 0.0
+    weighted_price_loss = 0.0
+    weighted_signal_loss = 0.0
+    weighted_change_loss = 0.0
+    total_samples = 0
+
+    with torch.no_grad():
+        for batch in dataloader:
+            inputs = [x.to(device, dtype=torch.float32) for x in batch["input"]]
+            labels = batch["labels"]
+            y_price = labels["price"].to(device, dtype=torch.float32)
+            y_signal = labels["signal"].to(device, dtype=torch.float32)
+            y_change = labels["change"].to(device, dtype=torch.float32)
+
+            out_prices, out_signal, out_changes = model(inputs, freqs_cis=freqs_cis)
+
+            if out_prices.ndim == 1:
+                out_prices = out_prices.unsqueeze(-1)
+            if y_price.ndim == 1:
+                y_price = y_price.unsqueeze(-1)
+
+            bsz = int(y_price.shape[0])
+            price_loss = F.mse_loss(out_prices.reshape(-1), y_price.reshape(-1), reduction="mean")
+            mapped_signals = (y_signal + 1).reshape(-1).long()
+            signal_loss = signal_loss_fn(out_signal, mapped_signals)
+            change_loss = F.mse_loss(out_changes.reshape(-1), y_change.reshape(-1), reduction="mean")
+            total_loss = (
+                config.loss_weights[0] * price_loss
+                + config.loss_weights[1] * signal_loss
+                + config.loss_weights[2] * change_loss
+            )
+
+            weighted_total_loss += float(total_loss.item()) * bsz
+            weighted_price_loss += float(price_loss.item()) * bsz
+            weighted_signal_loss += float(signal_loss.item()) * bsz
+            weighted_change_loss += float(change_loss.item()) * bsz
+            total_samples += bsz
+
+            pred_sig = torch.argmax(out_signal, dim=-1).reshape(-1) - 1
+            pred_prices_list.append(out_prices.detach().cpu().numpy())
+            true_prices_list.append(y_price.detach().cpu().numpy())
+            pred_signals_list.append(pred_sig.detach().cpu().numpy())
+            true_signals_list.append(y_signal.reshape(-1).detach().cpu().numpy())
+            pred_changes_list.append(out_changes.reshape(-1).detach().cpu().numpy())
+            true_changes_list.append(y_change.reshape(-1).detach().cpu().numpy())
+            close_windows_list.append(inputs[0][:, :, input_target_idx].detach().cpu().numpy())
+
+    if total_samples == 0:
+        raise ValueError(f"Evaluation dataloader for split '{split_name}' yielded 0 samples")
+
+    pred_prices = np.concatenate(pred_prices_list, axis=0)
+    true_prices = np.concatenate(true_prices_list, axis=0)
+    pred_signals = np.concatenate(pred_signals_list, axis=0).astype(np.int64)
+    true_signals = np.concatenate(true_signals_list, axis=0).astype(np.int64)
+    pred_changes = np.concatenate(pred_changes_list, axis=0)
+    true_changes = np.concatenate(true_changes_list, axis=0)
+    close_windows = np.concatenate(close_windows_list, axis=0)
+
+    if train_mean_returns is not None:
+        drift_pred = np.broadcast_to(
+            np.asarray(train_mean_returns, dtype=np.float64)[None, :], true_prices.shape
+        )
+        drift_source = "train_mean"
+    else:
+        drift_pred = compute_window_drift_predictions(close_windows, config.future_offset)
+        drift_source = "window_drift"
+
+    regression = compute_regression_metrics(
+        y_true=true_prices,
+        y_pred=pred_prices,
+        offsets=config.future_offset,
+        error_threshold=config.error_threshold,
+        drift_pred=drift_pred,
+    )
+    classification = compute_classification_metrics(true_signals, pred_signals)
+
+    last_closes = close_windows[:, -1]
+    tc = float(getattr(config, "transaction_cost", 0.0005))
+    segments = _extract_symbol_segments(dataloader, total_samples)
+    if segments is not None and len(segments) > 1:
+        per_symbol_bt: Dict[str, Dict[str, Any]] = {}
+        for sym, start, end in segments:
+            per_symbol_bt[sym] = compute_backtest_metrics(
+                close=last_closes[start:end],
+                signals=pred_signals[start:end],
+                transaction_cost=tc,
+            )
+        bt_vals = list(per_symbol_bt.values())
+        backtest: Dict[str, Any] = {
+            "strategy_return": float(np.mean([b["strategy_return"] for b in bt_vals])),
+            "buy_and_hold_return": float(np.mean([b["buy_and_hold_return"] for b in bt_vals])),
+            "buy_and_hold_gross_return": float(
+                np.mean([b["buy_and_hold_gross_return"] for b in bt_vals])
+            ),
+            "excess_return_vs_buy_and_hold": float(
+                np.mean([b["excess_return_vs_buy_and_hold"] for b in bt_vals])
+            ),
+            "num_trades": int(sum(b["num_trades"] for b in bt_vals)),
+            "transaction_cost": tc,
+            "n_bars": int(total_samples),
+            "aggregation": "equal_weight_mean_across_symbols",
+            "per_symbol": per_symbol_bt,
+        }
+    else:
+        backtest = compute_backtest_metrics(
+            close=last_closes,
+            signals=pred_signals,
+            transaction_cost=tc,
+        )
+
+    change_mse = float(np.mean((pred_changes - true_changes) ** 2))
+    change_mae = float(np.mean(np.abs(pred_changes - true_changes)))
+
+    loss_summary = {
+        "total": float(weighted_total_loss / total_samples),
+        "price": float(weighted_price_loss / total_samples),
+        "signal": float(weighted_signal_loss / total_samples),
+        "change": float(weighted_change_loss / total_samples),
+        "change_mse": change_mse,
+        "change_mae": change_mae,
+    }
+
+    agg = regression["aggregate"]
+    baselines = {
+        "persistence": {
+            "aggregate_mse": agg["persistence_mse"],
+            "aggregate_mae": agg["persistence_mae"],
+            "aggregate_skill_score": agg["skill_score"],
+            "per_offset": {
+                k: {
+                    "mse": v["persistence_mse"],
+                    "mae": v["persistence_mae"],
+                    "skill_score": v["skill_score"],
+                }
+                for k, v in regression["per_offset"].items()
+            },
+        },
+        "drift": {
+            "source": drift_source,
+            "aggregate_mse": agg.get("drift_mse"),
+            "aggregate_mae": agg.get("drift_mae"),
+            "aggregate_skill_score": agg.get("skill_score_vs_drift"),
+            "per_offset": {
+                k: {
+                    "mse": v.get("drift_mse"),
+                    "mae": v.get("drift_mae"),
+                    "skill_score": v.get("skill_score_vs_drift"),
+                }
+                for k, v in regression["per_offset"].items()
+            },
+        },
+        "directional": {
+            "always_up_accuracy": agg["always_up_accuracy"],
+            "majority_class_accuracy": agg["majority_class_accuracy"],
+            "per_offset": {
+                k: {
+                    "always_up_accuracy": v["always_up_accuracy"],
+                    "majority_class_accuracy": v["majority_class_accuracy"],
+                    "majority_class": v["majority_class"],
+                }
+                for k, v in regression["per_offset"].items()
+            },
+        },
+        "buy_and_hold": {
+            "net_return": backtest["buy_and_hold_return"],
+            "gross_return": backtest["buy_and_hold_gross_return"],
+            "excess_return": backtest["excess_return_vs_buy_and_hold"],
+        },
+    }
+
+    # Full-horizon arrays (1..max_offset) for legacy validate_model / TensorBoard compatibility
+    signed_ratio_all = (pred_prices - true_prices) / (true_prices + 1e-6)
+    abs_ratio_all = np.abs(signed_ratio_all)
+    legacy_arrays = {
+        "accuracies_pct": np.mean(abs_ratio_all < config.error_threshold, axis=0) * 100.0,
+        "error_ratios_pct": np.mean(abs_ratio_all, axis=0) * 100.0,
+        "error_trends_pct": np.mean(signed_ratio_all, axis=0) * 100.0,
+        "ud_accuracies_pct": np.mean((true_prices > 1.0) == (pred_prices > 1.0), axis=0) * 100.0,
+    }
+
+    result: Dict[str, Any] = {
+        "split_name": split_name,
+        "n_samples": int(total_samples),
+        "loss": loss_summary,
+        "per_offset": regression["per_offset"],
+        "aggregate": agg,
+        "baselines": baselines,
+        "classification": classification,
+        "backtest": backtest,
+        "_legacy_arrays": legacy_arrays,
+    }
+
+    if print_report:
+        print(format_evaluation_report(result))
+
+    return result
+
+
+def format_evaluation_report(result: Dict[str, Any]) -> str:
+    """Format a readable multi-line console summary for an evaluation result."""
+    lines: List[str] = []
+    split_name = result.get("split_name", "eval")
+    n_samples = result.get("n_samples", 0)
+    loss = result["loss"]
+    lines.append(
+        f"=== Evaluation [{split_name}] (n={n_samples}, total_loss={loss['total']:.6f}, "
+        f"price_mse={loss['price']:.6f}, signal_loss={loss['signal']:.6f}, change_mse={loss['change']:.6f}) ==="
+    )
+    lines.append(
+        f"{'Offset':>6} | {'MSE':>10} | {'PersistMSE':>10} | {'Skill':>8} | {'MAE':>9} | "
+        f"{'DirAcc':>7} | {'AlwUp':>7} | {'DriftSkill':>10}"
+    )
+    lines.append("-" * 86)
+    for key in sorted(result["per_offset"].keys(), key=lambda x: int(x)):
+        m = result["per_offset"][key]
+        skill_str = f"{m['skill_score']:+8.4f}" if m["skill_score"] is not None else "     N/A"
+        dskill = m.get("skill_score_vs_drift")
+        dskill_str = f"{dskill:+10.4f}" if dskill is not None else "       N/A"
+        lines.append(
+            f"{m['offset']:>6} | {m['mse']:>10.6f} | {m['persistence_mse']:>10.6f} | {skill_str} | "
+            f"{m['mae']:>9.6f} | {m['directional_accuracy']*100:>6.2f}% | "
+            f"{m['always_up_accuracy']*100:>6.2f}% | {dskill_str}"
+        )
+
+    agg = result["aggregate"]
+    agg_skill = f"{agg['skill_score']:+8.4f}" if agg["skill_score"] is not None else "     N/A"
+    agg_dskill = agg.get("skill_score_vs_drift")
+    agg_dskill_str = f"{agg_dskill:+10.4f}" if agg_dskill is not None else "       N/A"
+    lines.append("-" * 86)
+    lines.append(
+        f"{'AGG':>6} | {agg['mse']:>10.6f} | {agg['persistence_mse']:>10.6f} | {agg_skill} | "
+        f"{agg['mae']:>9.6f} | {agg['directional_accuracy']*100:>6.2f}% | "
+        f"{agg['always_up_accuracy']*100:>6.2f}% | {agg_dskill_str}"
+    )
+
+    cls3 = result["classification"]["all_classes"]
+    cls_nh = result["classification"]["non_hold_only"]
+    lines.append(
+        f"3-Class Signal Metrics (sell=-1, hold=0, buy=1): "
+        f"Macro F1={cls3['macro_f1']:.4f}, Weighted F1={cls3['weighted_f1']:.4f}, Acc={cls3['accuracy']:.4f}"
+    )
+    for name in ("sell", "hold", "buy"):
+        c = cls3["per_class"][name]
+        lines.append(
+            f"  {name:>4} ({c['label']:+d}): P={c['precision']:.4f}, R={c['recall']:.4f}, "
+            f"F1={c['f1']:.4f}, Support={c['support']}"
+        )
+    lines.append(f"  3x3 Confusion Matrix (rows=true [-1,0,1], cols=pred [-1,0,1]): {cls3['confusion_matrix']}")
+    lines.append(
+        f"  Pred counts: sell={cls3['pred_counts']['sell']}, hold={cls3['pred_counts']['hold']}, "
+        f"buy={cls3['pred_counts']['buy']}"
+    )
+    lines.append(
+        f"Non-Hold-Only Signal Metrics (true != 0, n={cls_nh['n_samples']}): "
+        f"Macro F1={cls_nh['macro_f1']:.4f}, 2x2 CM={cls_nh['confusion_matrix']}, "
+        f"pred_hold_on_non_hold={cls_nh['predicted_hold_on_non_hold']}"
+    )
+
+    bt = result["backtest"]
+    lines.append(
+        f"Backtest (tc={bt['transaction_cost']*100:.3f}%/trade, trades={bt['num_trades']}): "
+        f"Strategy={bt['strategy_return']*100:+.2f}% vs Buy&Hold(net)={bt['buy_and_hold_return']*100:+.2f}% "
+        f"(gross={bt['buy_and_hold_gross_return']*100:+.2f}%, excess={bt['excess_return_vs_buy_and_hold']*100:+.2f}%)"
+    )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Structured JSONL run logging
+# ---------------------------------------------------------------------------
+
+
+def get_git_commit(repo_dir: Optional[str] = None) -> str:
+    """Return current HEAD commit hash, or 'unknown' if git is unavailable."""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_dir,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _to_json_safe(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, (np.floating,)):
+        v = float(obj)
+        return v if math.isfinite(v) else None
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.bool_,)):
+        return bool(obj)
+    if isinstance(obj, np.ndarray):
+        return [_to_json_safe(x) for x in obj.tolist()]
+    if isinstance(obj, torch.Tensor):
+        return _to_json_safe(obj.detach().cpu().numpy())
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _to_json_safe(dataclasses.asdict(obj))
+    if isinstance(obj, dict):
+        return {str(k): _to_json_safe(v) for k, v in obj.items() if not str(k).startswith("_")}
+    if isinstance(obj, (list, tuple)):
+        return [_to_json_safe(x) for x in obj]
+    return str(obj)
+
+
+def serialize_config(config: ModelConfig) -> Dict[str, Any]:
+    """Serialize all ModelConfig fields (including derived post-init fields) to JSON-safe dict."""
+    cfg_dict = dataclasses.asdict(config)
+    for extra_attr in ("all_cols", "dim_head"):
+        if hasattr(config, extra_attr):
+            cfg_dict[extra_attr] = getattr(config, extra_attr)
+    return _to_json_safe(cfg_dict)
+
+
+def build_run_log_record(
+    eval_result: Dict[str, Any],
+    config: ModelConfig,
+    split_name: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    repo_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a structured JSON-serializable run log record."""
+    record: Dict[str, Any] = {
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "git_commit": get_git_commit(repo_dir=repo_dir),
+        "seed": config.seed,
+        "split_mode": getattr(config, "split_mode", "chronological"),
+        "split_name": split_name or eval_result.get("split_name", "eval"),
+        "config": serialize_config(config),
+        "n_samples": eval_result.get("n_samples"),
+        "loss": eval_result.get("loss"),
+        "per_offset": eval_result.get("per_offset"),
+        "aggregate": eval_result.get("aggregate"),
+        "baselines": eval_result.get("baselines"),
+        "classification": eval_result.get("classification"),
+        "backtest": eval_result.get("backtest"),
+    }
+    if metadata is not None:
+        record["metadata"] = metadata
+    return _to_json_safe(record)
+
+
+def append_metrics_log(
+    record: Dict[str, Any],
+    log_path: str = "runs/metrics.jsonl",
+) -> str:
+    """Append one strict JSON line to ``log_path`` (creating parent directories if needed)."""
+    parent = os.path.dirname(log_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    safe_record = _to_json_safe(record)
+    line = json.dumps(safe_record, ensure_ascii=False, allow_nan=False)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    return log_path
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint save / load & standalone evaluation
+# ---------------------------------------------------------------------------
+
+
+def save_checkpoint(
+    model: torch.nn.Module,
+    config: ModelConfig,
+    checkpoint_path: str,
+    extra: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Save model state_dict and ModelConfig fields to ``checkpoint_path``."""
+    parent = os.path.dirname(checkpoint_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload: Dict[str, Any] = {
+        "model_state_dict": model.state_dict(),
+        "config": dataclasses.asdict(config),
+    }
+    if extra:
+        payload["extra"] = extra
+    torch.save(payload, checkpoint_path)
+    return checkpoint_path
+
+
+def _config_from_dict(cfg_dict: Dict[str, Any], device: Optional[str] = None) -> ModelConfig:
+    valid_fields = {f.name for f in dataclasses.fields(ModelConfig)}
+    filtered = {k: v for k, v in cfg_dict.items() if k in valid_fields}
+    if device is not None:
+        filtered["device"] = device
+    # Keep signal_loss_weights from double-normalizing if saved after __post_init__
+    saved_sw = filtered.get("signal_loss_weights")
+    cfg = ModelConfig(**filtered)
+    if saved_sw is not None:
+        cfg.signal_loss_weights = list(saved_sw)
+    return cfg
+
+
+def load_checkpoint(
+    checkpoint_path: str,
+    config: Optional[ModelConfig] = None,
+    device: Optional[str] = None,
+) -> Tuple[TransformerModel, ModelConfig]:
+    """Load a saved checkpoint (either structured dict or raw state_dict)."""
+    target_device = device or (config.device if config is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+    payload = torch.load(checkpoint_path, map_location=target_device, weights_only=False)
+
+    if isinstance(payload, dict) and "model_state_dict" in payload:
+        state_dict = payload["model_state_dict"]
+        if config is None:
+            if "config" not in payload:
+                raise ValueError("Checkpoint has no embedded config; pass config explicitly.")
+            config = _config_from_dict(payload["config"], device=target_device)
+    else:
+        if config is None:
+            raise ValueError("Raw state_dict checkpoint requires config to be provided.")
+        state_dict = payload
+
+    model = TransformerModel(config)
+    model.load_state_dict(state_dict)
+    model.to(target_device)
+    model.eval()
+    return model, config
+
+
+def evaluate_checkpoint(
+    checkpoint_path: str,
+    dataloader: Any,
+    config: Optional[ModelConfig] = None,
+    device: Optional[str] = None,
+    split_name: str = "test",
+    train_mean_returns: Optional[np.ndarray] = None,
+    log_path: Optional[str] = None,
+    print_report: bool = True,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Load a saved checkpoint and run full evaluation (+ optional JSONL logging)."""
+    model, resolved_config = load_checkpoint(checkpoint_path, config=config, device=device)
+    result = evaluate_model(
+        model=model,
+        dataloader=dataloader,
+        config=resolved_config,
+        split_name=split_name,
+        train_mean_returns=train_mean_returns,
+        print_report=print_report,
+    )
+    if log_path:
+        meta = dict(metadata or {})
+        meta["checkpoint_path"] = checkpoint_path
+        record = build_run_log_record(result, resolved_config, split_name=split_name, metadata=meta)
+        append_metrics_log(record, log_path=log_path)
+    return result
+
+
+def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Standalone evaluation of a saved Sample_Chart_Model checkpoint.")
+    parser.add_argument("--checkpoint", required=True, help="Path to saved model checkpoint (.pt/.pth)")
+    parser.add_argument("--data", nargs="+", required=True, help="Hourly CSV file path(s)")
+    parser.add_argument("--split-mode", choices=["chronological", "cross_symbol"], default=None)
+    parser.add_argument("--split", choices=["train", "val", "test"], default="test")
+    parser.add_argument("--device", default=None)
+    parser.add_argument("--log-path", default="runs/metrics.jsonl")
+    parser.add_argument("--no-log", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    from train import load_multiscale_stock_data
+
+    args = _parse_args(argv)
+    model, cfg = load_checkpoint(args.checkpoint, device=args.device)
+    if args.split_mode is not None:
+        cfg.split_mode = args.split_mode
+
+    train_dl, val_dl, test_dl = load_multiscale_stock_data(
+        hourly_paths=args.data,
+        daily_paths=[None] * len(args.data),
+        config=cfg,
+    )
+    split_map = {"train": train_dl, "val": val_dl, "test": test_dl}
+    result = evaluate_model(model=model, dataloader=split_map[args.split], config=cfg, split_name=args.split)
+    if not args.no_log and args.log_path:
+        record = build_run_log_record(
+            result, cfg, split_name=args.split, metadata={"checkpoint_path": args.checkpoint}
+        )
+        append_metrics_log(record, log_path=args.log_path)
+    return result
+
+
+if __name__ == "__main__":
+    main()
