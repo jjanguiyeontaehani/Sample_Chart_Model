@@ -102,6 +102,8 @@ def setting(args):
         parts.append(f"d{d['dim']}L{d['layers']}W{d['window']}")
     if d['bs']:
         parts.append(f"bs{d['bs']}")
+    if args.get('seed'):
+        parts.append(f"seed{args['seed']}")
     return ' '.join(parts)
 
 
@@ -140,6 +142,20 @@ def analyze_main(a):
                          f"{fmt(m['mem_step'])} | {fmt(m['peak'])} ({fmt(m['peak_step'])}) | {m['peak_height']:.4f} | {m['rise']:.4f} | "
                          f"{m['final']:.4f} | {m['w0']:.1f} / {m['w_mem']:.1f} / {m['w_end']:.1f} | {m['steps']} | "
                          f"{fmt(m['secs'], 0)} | {tbs} |")
+        lines.append('')
+    # settings run with several seeds: mean +- std over seeds
+    agg = {}
+    for (tgt, st), rows in groups.items():
+        for r, m in rows:
+            key = (tgt, st, setting({**r['args'], 'seed': 0}))
+            agg.setdefault(key, []).append(m)
+    multi = sorted((k, v) for k, v in agg.items() if len(v) > 1)
+    if multi:
+        lines += ['## settings with several seeds (mean ± std)', '',
+                  '| target / set | setting | seeds | early best | rise after best | final |', '|---|---|---|---|---|---|']
+        for (tgt, st, lab), v in multi:
+            ms = lambda k: f"{np.mean([x[k] for x in v]):.4f}±{np.std([x[k] for x in v]):.4f}"
+            lines.append(f'| {tgt} / {st} | {lab} | {len(v)} | {ms("early_best")} | {ms("rise")} | {ms("final")} |')
         lines.append('')
     open(os.path.join(OUT, 'leaderboard_sweep.md'), 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
     print('\n'.join(lines))

@@ -1,0 +1,19 @@
+# u64 seed check (seeds 1, 2) for alpha 1 / 0.25 / 0.1, lr 1e-3 wu100 wd1 bs8192, 3k steps, val only
+vol_u64_a1_lr1e-3_seed1 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 1 --seed 1
+vol_u64_a1_lr1e-3_seed2 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 1 --seed 2
+vol_u64_a0.25_lr1e-3_seed1 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.25 --seed 1
+vol_u64_a0.25_lr1e-3_seed2 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.25 --seed 2
+vol_u64_a0.1_lr1e-3_seed1 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.1 --seed 1
+vol_u64_a0.1_lr1e-3_seed2 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.1 --seed 2
+sig_u64_a1_lr1e-3_seed1 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 1 --seed 1
+sig_u64_a1_lr1e-3_seed2 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 1 --seed 2
+sig_u64_a0.25_lr1e-3_seed1 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.25 --seed 1
+sig_u64_a0.25_lr1e-3_seed2 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.25 --seed 2
+sig_u64_a0.1_lr1e-3_seed1 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.1 --seed 1
+sig_u64_a0.1_lr1e-3_seed2 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.1 --seed 2
+ret_u64_a1_lr1e-3_seed1 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 1 --seed 1
+ret_u64_a1_lr1e-3_seed2 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 1 --seed 2
+ret_u64_a0.25_lr1e-3_seed1 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.25 --seed 1
+ret_u64_a0.25_lr1e-3_seed2 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.25 --seed 2
+ret_u64_a0.1_lr1e-3_seed1 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.1 --seed 1
+ret_u64_a0.1_lr1e-3_seed2 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --lr 1e-3 --warmup 100 --init-scale 0.1 --seed 2
