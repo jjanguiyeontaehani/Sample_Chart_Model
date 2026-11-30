@@ -66,7 +66,7 @@ python -m data.exog earnings         # 64종목 실적일(yfinance, 캐시; --re
 | `model/pooled.py` | 64종목 universe, 공통 bar grid 정렬·품질 표, 종목별 레짐/장벽 라벨 |
 | `model/window_gather.py` | 다종목 window를 GPU에서 배치마다 gather(`WindowGather`, 미리 만들지 않음; `vol_exp.py --loader gather`, `pooled_exp.py --methods tf`) |
 | `data/fetch_alpaca.py`, `data/exog.py` | Alpaca 1h 수집기, exogenous 특징 |
-| `scripts/` | `vol_exp.py`·`vol_report.py`(변동성/방향 실험), `pooled_exp.py`·`pooled_val.py`(통합 실험), `daily_vol.py`(일 단위 변동성), `signal_bt.py`(신호 backtest 변형), `risk_variants_report.py`(오버레이 변형 요약), `baselines.py`, `run_exps.sh`·`batch1.sh`·`run_vol_final.sh`(실험 실행 묶음), `test.ps1`·`test.sh` |
+| `scripts/` | `vol_exp.py`·`vol_report.py`(변동성/방향 실험), `pooled_exp.py`·`pooled_val.py`(통합 실험), `gen_report.py`(TF 일반화 비교 표), `daily_vol.py`(일 단위 변동성), `signal_bt.py`(신호 backtest 변형), `risk_variants_report.py`(오버레이 변형 요약), `baselines.py`, `run_exps.sh`·`batch1.sh`·`run_vol_final.sh`(실험 실행 묶음), `test.ps1`·`test.sh` |
 | `configs/default.toml` | 모든 설정 필드의 기본값과 설명(테스트가 코드 기본값과 일치 검사) |
 | `tests/` | pytest(합성 데이터, CPU) |
 | `parse_chart.ipynb` | yfinance CSV 생성·라벨 탐색(선택, `--extra notebook`) |
@@ -124,6 +124,8 @@ python scripts/pooled_exp.py report --spec runs/pooled/spec_part1.txt --ref "HAR
 python scripts/pooled_exp.py run --set universe --methods harx hgb --earnings own --tag uni_earn    # 종목별 실적일
 python scripts/pooled_exp.py run --set universe --methods tf --earnings own --tf-lr 1e-4 --tag uni_earn_tf_lr1e4   # Transformer, GPU window gather
 python scripts/vol_exp.py --task vol --feats exog --models tf --loader gather   # 기본 --loader index와 결과 동일
+python scripts/pooled_exp.py run --set universe --methods tf --earnings own --tf-lr 1e-4 --tf-eval-every 4 --tf-patience 6 \n    --tf-seeds 0 1 2 3 4 --tag g_base                                   # 권장 TF: epoch 안 early stopping + 5 seed 앙상블(g_base_sens__tf)
+python scripts/gen_report.py --spec runs/gen/spec.txt --ref "1 TF baseline P4, 5 seeds" --out runs/gen/report.md   # 일반화 비교 표
 python scripts/daily_vol.py run --set orig --methods har_d har harx hgb harnet harnet_x --tag d4    # 일 단위 변동성
 python scripts/daily_vol.py report --runs d4 d64 --out runs/daily_vol/report.md
 python scripts/signal_bt.py --data data/alpaca/{AAPL,GOOGL,QQQ,TQQQ}_1h_alpaca_*.csv --folds 3    # 신호 backtest 변형
@@ -146,4 +148,4 @@ pwsh scripts/test.ps1 [pytest 인자]                  # CUDA를 숨기고 실�
 - Transformer 신호 모델은 실데이터(Alpaca 4종목)로 몇 가지 설정을 돌렸지만 edge가 없었고, dense loss·patching·symbol/달력 embedding의 효과는 분리해 입증하지 못했다. 신호 임계값은 val 하나에서 고르므로 val이 짧으면 과적합될 수 있다.
 - 리스크 레이어 결정은 기본 하루 1번이다(`--rebalance bar`는 opt-in이며 더 나빴다). 하루 봉 수가 24를 넘는 데이터(15분봉 등)는 세션 순번이 23에서 잘린다. `daily_paths`는 무시하고 `reinit_percent`는 예약 필드이며 쓰이지 않는다.
 - exog 실적일 특징의 기본값(`earnings='proxy'`)은 AAPL/GOOGL 외 종목에 AAPL+GOOGL 실적일을 대리값으로 쓴다(기존 결과 재현용). 종목별 실적일(`earnings='own'`)은 opt-in이고 ETF는 계속 대리값을 쓴다. yfinance는 실제 발표일만 주므로 "15거래일 전에는 공지된다"는 가정이 늦게 공지된 경우에 어긋날 수 있다.
-- Transformer 변동성 head는 64종목 통합(`model/window_gather.py`로 GPU에서 window gather)에서도 HGB보다 나쁘고(h7 MSE +9%, h30 +21%), HAR-X와는 비슷하다. 모든 학습이 첫 epoch 뒤 과적합한다(`docs/experiments.md` 8절).
+- Transformer 변동성 head는 64종목 통합(`model/window_gather.py`로 GPU에서 window gather)에서도 HGB보다 나쁘다. epoch 안 early stopping(`--tf-eval-every 4 --tf-patience 6`)과 5 seed 앙상블을 쓰면 HAR-X는 확실히 이기지만(h7/h30 MSE -6/-13%) HGB보다는 여전히 +5/+6% 나쁘다. 정규화·증강·looped depth·Muon·EMA는 앙상블 위에서 유의한 이득이 없었다(`docs/experiments.md` 8.1절).

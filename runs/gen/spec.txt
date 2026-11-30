@@ -1,0 +1,39 @@
+# label | run(s). P4 = val 4x/epoch, patience 6 evals; all TF rows lr 1e-4 unless noted, --earnings own, 64 symbols
+HAR-X | uni_earn__harx
+HGB (pooled) | uni_earn__hgb
+1 TF baseline (old protocol: epoch eval), 3 seeds | seeds:uni_earn_tf_lr1e4_s0__tf,uni_earn_tf_lr1e4_s1__tf,uni_earn_tf_lr1e4_s2__tf
+1 TF baseline (old protocol), 3-seed ensemble | uni_earn_tf_lr1e4_sens__tf
+1 TF baseline P4, 5 seeds | seeds:g_base_s0__tf,g_base_s1__tf,g_base_s2__tf,g_base_s3__tf,g_base_s4__tf
+3 TF baseline P4, 5-seed ensemble | g_base_sens__tf
+3 TF baseline P4 + EMA 0.995, 3 seeds | seeds:g_ema995_s0__tf,g_ema995_s1__tf,g_ema995_s2__tf
+3 TF baseline P4 + EMA 0.999, s0 | seeds:g_ema999_s0__tf
+3 TF baseline P4 + EMA 0.9995, s0 | seeds:g_ema9995_s0__tf
+2 looped 1 layer x2 (=1-layer params), 3 seeds | seeds:g_L1x2_s0__tf,g_L1x2_s1__tf,g_L1x2_s2__tf
+2 looped 1 layer x3, s0 | seeds:g_L1x3_s0__tf
+2 looped 2 layers x2, s0 | seeds:g_L2x2_s0__tf
+2 control: 1 layer unshared, s0 | seeds:g_L1_s0__tf
+4 Muon lr 1e-4, 3 seeds | seeds:g_muon1e4_s0__tf,g_muon1e4_s1__tf,g_muon1e4_s2__tf
+4 Muon lr 3e-4, s0 | seeds:g_muon3e4_s0__tf
+4 Muon lr 1e-3, s0 | seeds:g_muon1e3_s0__tf
+4 Muon lr 3e-3, s0 | seeds:g_muon3e3_s0__tf
+5 dim 32, 3 seeds | seeds:g_d32_s0__tf,g_d32_s1__tf,g_d32_s2__tf
+5 dim 128, s0 | seeds:g_d128_s0__tf
+5 dropout 0.2, s0 | seeds:g_drop2_s0__tf
+5 dropout 0.3, s0 | seeds:g_drop3_s0__tf
+5 wd 0.2, 3 seeds | seeds:g_wd2_s0__tf,g_wd2_s1__tf,g_wd2_s2__tf
+5 wd 0.01, s0 | seeds:g_wd001_s0__tf
+5 window 32, s0 | seeds:g_W32_s0__tf
+5 window 100, 3 seeds | seeds:g_W100_s0__tf,g_W100_s1__tf,g_W100_s2__tf
+5 lr 5e-5, 3 seeds | seeds:g_lr5e5_s0__tf,g_lr5e5_s1__tf,g_lr5e5_s2__tf
+5 val 8x/epoch (patience 12), 3 seeds | seeds:g_ev8_s0__tf,g_ev8_s1__tf,g_ev8_s2__tf
+6 noise 0.05, s0 | seeds:g_noise05_s0__tf
+6 noise 0.1, s0 | seeds:g_noise10_s0__tf
+6 noise 0.2, 3 seeds | seeds:g_noise20_s0__tf,g_noise20_s1__tf,g_noise20_s2__tf
+6 crop 0.5 (train L~U[32,64]), 3 seeds | seeds:g_crop50_s0__tf,g_crop50_s1__tf,g_crop50_s2__tf
+6 symbol-dummy dropout 0.1, s0 | seeds:g_sd10_s0__tf
+6 symbol-dummy dropout 0.3, s0 | seeds:g_sd30_s0__tf
+6 symbol-dummy dropout 0.5, s0 | seeds:g_sd50_s0__tf
+7 finalist A (W100 crop.5 d32 EMA.995 noise.2 wd.2), 5 seeds | seeds:g_finA_s0__tf,g_finA_s1__tf,g_finA_s2__tf,g_finA_s3__tf,g_finA_s4__tf
+7 finalist A, 5-seed ensemble | g_finA_sens__tf
+7 finalist B (A + Muon 1e-4), 5 seeds | seeds:g_finB_s0__tf,g_finB_s1__tf,g_finB_s2__tf,g_finB_s3__tf,g_finB_s4__tf
+7 finalist B, 5-seed ensemble | g_finB_sens__tf
