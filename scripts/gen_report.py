@@ -11,7 +11,7 @@ the train-only var_scale needs train-range forecasts, which the saved npz files 
 
 Columns: val = min early-stopping val loss (standardised MSE over both horizons, mean over folds; the selection
 criterion), test MSE/QLIKE h7/h30 (day-averaged, as in pooled_exp report), epochs-to-best (epochs of training at
-the selected weights), wall time per fold (training + prediction), Δ test MSE/QLIKE vs --ref with per-fold signs.
+the selected weights), steps-to-best (optimizer steps at the selected weights), wall time per fold (training + prediction), Δ test MSE/QLIKE vs --ref with per-fold signs.
 """
 import argparse
 import json
@@ -32,8 +32,12 @@ def tf_info(meta):
     if 'val_hist' not in i:
         return None
     frac = i.get('best_epoch_frac', i['best_ep'] + 1)
+    steps = i.get('best_step')
+    if steps is None and 'n_train' in i:   # runs before grad_accum: one optimizer step per batch
+        bs = meta.get('tf_params', {}).get('tf_bs') or 512
+        steps = frac * -(-int(i['n_train']) // int(bs))
     return {'val': float(np.min(i['val_hist'])), 'ep': float(frac), 'secs': float(meta['secs']),
-            'n_params': i.get('n_params')}
+            'n_params': i.get('n_params'), 'steps': None if steps is None else float(steps)}
 
 
 def fmt(v, d=4):
@@ -67,10 +71,10 @@ def main():
     R = {r['label']: r for r in rows}
     ref = R[a.ref]
     head = ('| variant | n | val loss | h7 MSE | h7 QLIKE | h30 MSE | h30 QLIKE | Δh7 MSE % | Δh30 MSE % | '
-            'Δh7 QLIKE % | Δh30 QLIKE % | improved (fold×seed) | epochs-to-best | wall s/fold |')
+            'Δh7 QLIKE % | Δh30 QLIKE % | improved (fold×seed) | epochs-to-best | steps-to-best | wall s/fold |')
     lines = ['# 64-symbol pooled TF vol head: generalization levers (test, walk-forward 3 folds)', '',
              f'Δ = relative test loss vs `{a.ref}`, paired by fold (and seed for seeds rows); improved = share of '
-             'paired fold(×seed) cells with lower h7+h30 MSE.', '', head, '|' + '---|' * 14]
+             'paired fold(×seed) cells with lower h7+h30 MSE.', '', head, '|' + '---|' * 15]
     js = []
     for r in rows:
         n = len(r['runs']) * 3
@@ -78,6 +82,7 @@ def main():
         vals = [i['val'] for inf in r['infos'] for i in inf if i]
         eps = [i['ep'] for inf in r['infos'] for i in inf if i]
         secs = [i['secs'] for inf in r['infos'] for i in inf if i]
+        stp = [i['steps'] for inf in r['infos'] for i in inf if i and i.get('steps') is not None]
         # paired deltas
         if r['kind'] == 'seeds' and ref['kind'] == 'seeds' and len(ref['acc']) >= len(r['acc']):
             pairs = list(zip(r['acc'], ref['acc'][:len(r['acc'])]))
@@ -96,8 +101,8 @@ def main():
         else:
             dcells = ' | '.join(dd(h, k) for h, k in ((7, 'mse'), (30, 'mse'), (7, 'qlike'), (30, 'qlike'))) + f' | {sum(imp)}/{len(imp)}'
         lines.append(f"| {r['label']} | {n} | {fmt(vals) if vals else '-'} | {cell(7, 'mse')} | {cell(7, 'qlike')} | "
-                     f"{cell(30, 'mse')} | {cell(30, 'qlike')} | {dcells} | {ep_s} | {wall} |")
-        js.append({'label': r['label'], 'n': n, 'val': vals, 'eps': eps, 'secs': secs,
+                     f"{cell(30, 'mse')} | {cell(30, 'qlike')} | {dcells} | {ep_s} | {fmt(stp, 0) if stp else '-'} | {wall} |")
+        js.append({'label': r['label'], 'n': n, 'val': vals, 'eps': eps, 'secs': secs, 'steps': stp,
                    'test': {h: {k: [x for ac in r['acc'] for x in ac[h][k]] for k in ('mse', 'qlike')} for h in risk.HORIZONS},
                    'delta': {f'{h}_{k}': v for (h, k), v in d.items()}})
     for er in a.extra_refs + [a.ref]:
