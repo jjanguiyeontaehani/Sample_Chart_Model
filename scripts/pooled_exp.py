@@ -102,7 +102,8 @@ def tf_stats(P, close, last, tr):
 TF_HP = ('tf_window', 'tf_dim', 'tf_layers', 'tf_drop', 'tf_lr', 'tf_bs', 'tf_epochs', 'tf_patience', 'gather_dtype',
          'tf_shuffle', 'tf_share', 'tf_loops', 'tf_opt', 'tf_muon_lr', 'tf_wd', 'tf_ema', 'tf_noise', 'tf_crop',
          'tf_symdrop', 'tf_eval_every', 'tf_grad_accum', 'tf_sched', 'tf_warmup', 'tf_min_lr_ratio',
-         'tf_init_scale', 'tf_head_zero', 'tf_res_scale')
+         'tf_init_scale', 'tf_head_zero', 'tf_res_scale', 'tf_heads', 'tf_ff', 'tf_attn_drop', 'tf_beta1',
+         'tf_beta2', 'tf_eps', 'tf_clip', 'tf_loss', 'tf_huber_delta')
 
 
 def _accum(v):
@@ -162,13 +163,14 @@ def run_tf(a, fr, syms, feats, bounds):
             t1 = time.time(); torch.cuda.reset_peak_memory_stats()
             m = V.TF(len(cols), len(Hs), 'vol', W=W, d=a.tf_dim, layers=a.tf_layers, drop=a.tf_drop, seed=k,
                      share=a.tf_share, loops=a.tf_loops, init_scale=a.tf_init_scale, head_zero=a.tf_head_zero,
-                     res_scale=a.tf_res_scale)
+                     res_scale=a.tf_res_scale, heads=a.tf_heads, ff=a.tf_ff, attn_drop=a.tf_attn_drop)
             m.shuffle_mode = a.tf_shuffle
             m.fit(G, st_tr, (y_tr - ym) / ys, st_va, (y_va - ym) / ys, epochs=a.tf_epochs, patience=a.tf_patience,
                   lr=a.tf_lr, bs=a.tf_bs, wd=a.tf_wd, opt=a.tf_opt, muon_lr=a.tf_muon_lr, ema=a.tf_ema,
                   noise=a.tf_noise, crop=a.tf_crop, symdrop=a.tf_symdrop, sym_cols=np.flatnonzero(symc),
                   eval_every=a.tf_eval_every, grad_accum=a.tf_grad_accum, sched=a.tf_sched, warmup=a.tf_warmup,
-                  min_lr_ratio=a.tf_min_lr_ratio)
+                  min_lr_ratio=a.tf_min_lr_ratio, betas=(a.tf_beta1, a.tf_beta2), eps=a.tf_eps, clip=a.tf_clip,
+                  loss=a.tf_loss, huber_delta=a.tf_huber_delta, qlike_scale=ys)
             o = m.predict(G, st_all) * ys + ym
             full = {s: np.full((len(fr[s]), len(Hs)), np.nan) for s in syms}
             for i, s in enumerate(syms):
@@ -487,13 +489,23 @@ def main():
     t.add_argument('--tf-eval-every', type=int, default=1, help='val evaluations per epoch (patience counts evals)')
     t.add_argument('--tf-grad-accum', type=_accum, default=1,
                    help='batches per optimizer step: 1 (default) | K | "epoch" (one step per epoch, full-epoch mean grad)')
-    t.add_argument('--tf-sched', choices=['const', 'cosine'], default='const',
+    t.add_argument('--tf-sched', choices=['const', 'cosine', 'linear'], default='const',
                    help='LR schedule per optimizer step (cosine: linear warmup + cosine over epochs x steps/epoch)')
     t.add_argument('--tf-warmup', type=float, default=0.0, help='warmup fraction of the planned optimizer steps')
     t.add_argument('--tf-min-lr-ratio', type=float, default=0.0, help='cosine floor as a fraction of the lr')
     t.add_argument('--tf-init-scale', type=float, default=1.0, help='init alpha: x all >=2-D weights except pos')
     t.add_argument('--tf-head-zero', action='store_true', help='zero-init the output head')
     t.add_argument('--tf-res-scale', action='store_true', help='residual out-projections x 1/sqrt(2 layers) at init')
+    t.add_argument('--tf-heads', type=int, default=4)
+    t.add_argument('--tf-ff', type=int, default=2, help='FFN width as a multiple of --tf-dim')
+    t.add_argument('--tf-attn-drop', type=float, default=None, help='attention-weight dropout (default = --tf-drop)')
+    t.add_argument('--tf-beta1', type=float, default=0.9)
+    t.add_argument('--tf-beta2', type=float, default=0.999)
+    t.add_argument('--tf-eps', type=float, default=1e-8)
+    t.add_argument('--tf-clip', type=float, default=1.0, help='grad-norm clip (<= 0: off)')
+    t.add_argument('--tf-loss', choices=['mse', 'huber', 'qlike'], default='mse',
+                   help='vol loss on the standardised log-RV targets (early stopping uses the same loss)')
+    t.add_argument('--tf-huber-delta', type=float, default=1.0)
     p = sub.add_parser('report')
     p.add_argument('--spec', required=True, help='lines "label | run_tag__method"')
     p.add_argument('--ref', nargs='*', default=['harx'], help='overlay Sharpe-test references')

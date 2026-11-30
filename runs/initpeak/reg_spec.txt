@@ -1,0 +1,8 @@
+# label | run tag prefix | seeds   (regular 64-symbol vol TF protocol; W64 d64 2L drop0.1 bs512 lr1e-4 eval4 pat6)
+default (g_base) | g_base | 0 1 2 3 4
+default s0 | g_base | 0
+init alpha 0.5 | ip_a0.5 | 0
+init alpha 0.25 | ip_a0.25 | 0
+init alpha 0.1 | ip_a0.1 | 0
+head zero | ip_hz | 0
+res scale | ip_rs | 0

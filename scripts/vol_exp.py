@@ -100,6 +100,7 @@ class TF:
     Generalization options (defaults = the original model, bit-identical):
       share=True, loops=k : weight-tied looped depth; the ``layers`` unique layers are applied k times in order
                             (param count of ``layers`` layers, depth ``layers*k``).
+      ff (FFN width multiple of d, default 2), attn_drop (attention-weight dropout; default = drop).
       init_scale=alpha, head_zero, res_scale : opt-in init rescaling after the default init
                             (``model/init_scale.rescale_init``: all >=2-D weights except pos x alpha; zero output head;
                             residual out-projections x 1/sqrt(2 * n_layers)).
@@ -115,7 +116,7 @@ class TF:
     ``warmup`` x planned steps, then cosine to ``min_lr_ratio`` x lr at epochs x steps_per_epoch)."""
 
     def __init__(self, nin, nout, task, W=64, d=64, layers=2, heads=4, drop=0.1, seed=0, dev='cuda',
-                 share=False, loops=1, init_scale=1.0, head_zero=False, res_scale=False):
+                 share=False, loops=1, init_scale=1.0, head_zero=False, res_scale=False, ff=2, attn_drop=None):
         import torch, torch.nn as nn
         torch.manual_seed(seed); np.random.seed(seed)
         self.torch, self.dev, self.W, self.task, self.seed = torch, dev, W, task, seed
@@ -124,7 +125,7 @@ class TF:
             def __init__(s):
                 super().__init__()
                 s.inp = nn.Linear(nin, d); s.pos = nn.Parameter(torch.zeros(1, W, d))
-                mk = lambda: nn.TransformerEncoderLayer(d, heads, 2 * d, drop, batch_first=True, norm_first=True)
+                mk = lambda: nn.TransformerEncoderLayer(d, heads, ff * d, drop, batch_first=True, norm_first=True)
                 el = mk()
                 if share:
                     s.blocks = nn.ModuleList([el] + [mk() for _ in range(layers - 1)]); s.loops = loops
@@ -143,6 +144,10 @@ class TF:
                     h = s.enc(h)
                 return s.head(s.norm(h[:, -1]))
         self.net = Net()
+        if attn_drop is not None:   # opt-in: attention-weight dropout separate from the residual/FFN dropout
+            for m in self.net.modules():
+                if isinstance(m, nn.MultiheadAttention):
+                    m.dropout = float(attn_drop)
         if init_scale != 1.0 or head_zero or res_scale:   # opt-in (model/init_scale.py); defaults untouched
             from init_scale import rescale_init
             rescale_init(self.net, init_scale, head_zero, res_scale)
@@ -184,23 +189,30 @@ class TF:
             (mu if p.ndim == 2 and n.startswith(('enc.', 'blocks.')) else rest).append(p)
         return mu, rest
 
-    def _optimizers(self, opt, lr, wd, muon_lr):
+    def _optimizers(self, opt, lr, wd, muon_lr, betas=(0.9, 0.999), eps=1e-8):
         torch = self.torch
         if opt == 'adamw':
-            return [torch.optim.AdamW(self.net.parameters(), lr=lr, weight_decay=wd)]
+            return [torch.optim.AdamW(self.net.parameters(), lr=lr, weight_decay=wd, betas=betas, eps=eps)]
         mu, rest = self.param_groups()
         if hasattr(torch.optim, 'Muon'):
             muon = torch.optim.Muon(mu, lr=muon_lr, weight_decay=wd, momentum=0.95, nesterov=True, ns_steps=5,
                                     adjust_lr_fn='match_rms_adamw')
         else:
             raise RuntimeError('torch.optim.Muon not available (needs torch >= 2.9)')
-        return [muon, torch.optim.AdamW(rest, lr=lr, weight_decay=wd)]
+        return [muon, torch.optim.AdamW(rest, lr=lr, weight_decay=wd, betas=betas, eps=eps)]
 
     def fit(self, X, idx_tr, y_tr, idx_va, y_va, epochs=30, patience=4, lr=5e-4, bs=512, wd=0.05, opt='adamw',
             muon_lr=None, ema=0.0, noise=0.0, crop=1.0, symdrop=0.0, sym_cols=None, eval_every=1,
-            grad_accum=1, sched='const', warmup=0.0, min_lr_ratio=0.0):
+            grad_accum=1, sched='const', warmup=0.0, min_lr_ratio=0.0, betas=(0.9, 0.999), eps=1e-8, clip=1.0,
+            loss='mse', huber_delta=1.0, qlike_scale=None):
+        """... loss (vol): 'mse' (default) | 'huber' (delta ``huber_delta``) | 'qlike' on the standardised log-vol
+        targets: d = 2 * s * (y - p) with s = ``qlike_scale`` (per-output target std) -> exp(d) - d - 1, i.e. QLIKE of
+        the implied variance forecast. Early stopping uses the same loss on val. clip: grad-norm clip (<= 0: off)."""
         torch = self.torch; F = torch.nn.functional
-        opts = self._optimizers(opt, lr, wd, lr if muon_lr is None else muon_lr)
+        opts = self._optimizers(opt, lr, wd, lr if muon_lr is None else muon_lr, tuple(betas), eps)
+        self.loss = loss; self.huber_delta = huber_delta
+        self.qlike_scale = None if qlike_scale is None else np.asarray(qlike_scale, np.float32)
+        qs = None if qlike_scale is None else torch.as_tensor(self.qlike_scale, device=self.dev)
         ytr = torch.as_tensor(y_tr, dtype=torch.float32, device=self.dev)
         best, bad, state, hist = np.inf, 0, None, []
         self.train_secs, self.epoch_secs, self.train_loss = [], [], []
@@ -238,6 +250,8 @@ class TF:
                 if wu > 0 and st < wu:
                     return (st + 1) / wu
                 pr = min(max((st - wu) / max(1, total - wu), 0.0), 1.0)
+                if sched == 'linear':
+                    return min_lr_ratio + (1 - min_lr_ratio) * (1 - pr)
                 return min_lr_ratio + (1 - min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * pr)) if sched == 'cosine' else 1.0
             scheds = [torch.optim.lr_scheduler.LambdaLR(op, mult) for op in opts]
         self.lr_hist = []; nstep = 0; self.best_step = 0
@@ -259,8 +273,15 @@ class TF:
                         xb = xb.masked_fill(drop_s & sc, 0.0)
                 out = self.net(xb); yb = ytr[torch.as_tensor(o, device=self.dev)]
                 m = ~torch.isnan(yb)
-                loss = (F.mse_loss(out[m], yb[m]) if self.task == 'vol'
-                        else F.binary_cross_entropy_with_logits(out[m], yb[m]))
+                if self.task != 'vol':
+                    loss = F.binary_cross_entropy_with_logits(out[m], yb[m])
+                elif self.loss == 'mse':
+                    loss = F.mse_loss(out[m], yb[m])
+                elif self.loss == 'huber':
+                    loss = F.huber_loss(out[m], yb[m], delta=self.huber_delta)
+                else:   # qlike on the implied variance (per-output scale broadcast over the batch)
+                    dq = (2 * qs * (yb - out.float()))[m].clamp(max=20.0)
+                    loss = (torch.exp(dq) - dq - 1).mean()
                 if nb % K == 0:
                     for op in opts:
                         op.zero_grad()
@@ -268,7 +289,8 @@ class TF:
                 lsum += loss.detach(); nb += 1
                 if nb % K and nb != nb_ep:
                     continue   # accumulate: no step yet
-                torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+                if clip and clip > 0:
+                    torch.nn.utils.clip_grad_norm_(self.net.parameters(), clip)
                 for op in opts:
                     op.step()
                 for sc_ in scheds:
@@ -302,6 +324,13 @@ class TF:
         pv = self.predict(X, idx_va, raw=True)
         m = ~np.isnan(yv)
         if self.task == 'vol':
+            lf = getattr(self, 'loss', 'mse')
+            if lf == 'huber':
+                e = np.abs(pv[m] - yv[m]); dl = self.huber_delta
+                return np.mean(np.where(e < dl, 0.5 * e ** 2, dl * (e - 0.5 * dl)))
+            if lf == 'qlike':
+                dq = np.minimum((2 * self.qlike_scale[None] * (yv - pv))[m], 20.0)
+                return np.mean(np.exp(dq) - dq - 1)
             return np.mean((pv[m] - yv[m]) ** 2)
         p = 1 / (1 + np.exp(-pv[m])); return -np.mean(yv[m] * np.log(p + 1e-7) + (1 - yv[m]) * np.log(1 - p + 1e-7))
 
