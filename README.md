@@ -126,6 +126,7 @@ python scripts/pooled_exp.py run --set universe --methods tf --earnings own --tf
 python scripts/vol_exp.py --task vol --feats exog --models tf --loader gather   # 기본 --loader index와 결과 동일
 python scripts/pooled_exp.py run --set universe --methods tf --earnings own --tf-lr 1e-4 --tf-eval-every 4 --tf-patience 6 \n    --tf-seeds 0 1 2 3 4 --tag g_base                                   # 권장 TF: epoch 안 early stopping + 5 seed 앙상블(g_base_sens__tf)
 python scripts/gen_report.py --spec runs/gen/spec.txt --ref "1 TF baseline P4, 5 seeds" --out runs/gen/report.md   # 일반화 비교 표
+python scripts/pooled_exp.py run --set universe --methods tf --earnings own --tf-grad-accum epoch --tf-lr 1e-3 --tf-epochs 200 --tf-patience 15 --tag a_ep_lr1e-3   # epoch당 1 step(원래 방식), 비교는 docs/experiments.md 8.2
 python scripts/daily_vol.py run --set orig --methods har_d har harx hgb harnet harnet_x --tag d4    # 일 단위 변동성
 python scripts/daily_vol.py report --runs d4 d64 --out runs/daily_vol/report.md
 python scripts/signal_bt.py --data data/alpaca/{AAPL,GOOGL,QQQ,TQQQ}_1h_alpaca_*.csv --folds 3    # 신호 backtest 변형

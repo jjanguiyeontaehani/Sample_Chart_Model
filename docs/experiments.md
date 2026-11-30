@@ -13,6 +13,8 @@
 | [`runs/daily_vol/report.md`](../runs/daily_vol/report.md) | 일 단위(1/5/20거래일) 변동성 타깃, HAR-daily 기준 (`scripts/daily_vol.py`, `runs/daily_vol/queue.sh`) |
 | [`runs/pooled/report_earn.md`](../runs/pooled/report_earn.md) | 종목별 실적일 vs AAPL/GOOGL 대리값, 64종목 통합 (spec: `spec_earn.txt`, `queue_earn.sh`) |
 | [`runs/pooled/report_tf.md`](../runs/pooled/report_tf.md) | Transformer 변동성 head 64종목 통합(GPU window gather) vs HAR-X/HGB (spec: `spec_tf.txt`, `queue_tf.sh`) |
+| [`runs/gen/report.md`](../runs/gen/report.md) | TF 변동성 head 일반화 개선 비교(8.1) |
+| [`runs/accum/report.md`](../runs/accum/report.md) | optimizer step 빈도(batch마다 / K batch / epoch당 1회) 비교(8.2) |
 
 `runs/risk/`(`report.md`, `records.jsonl`, `sharpe_tests.json`), `runs/risk_v/<변형>/`, `runs/daily_vol/<tag>__<method>/`, `runs/signal_bt/records.jsonl`, `runs/vol/results.jsonl`은 git에 없고 위 명령으로 다시 만든다.
 
@@ -211,6 +213,35 @@ GPU 연산이 병목이라 loader 차이는 3% 이내다. 64종목에서는 gath
 - 권장: TF를 쓴다면 P4(epoch 안 early stopping) + 5 seed 앙상블을 기본으로 한다. 최종 B 설정은 비용 대비 이득이 유의하지 않아 선택 사항이다. 변동성 예측 기본값은 계속 HGB(또는 HAR-X)다.
 - 구현: `scripts/vol_exp.TF`의 옵션(`share`/`loops`, `fit(opt='muon', ema, noise, crop, symdrop, eval_every, wd)`, 기본값은 이전과 비트 단위로 같음, GPU에서 기존 결과 재현 확인), `pooled_exp.py run --methods tf --tf-*` 플래그. Muon은 torch 2.14의 `torch.optim.Muon`(Newton-Schulz 5회, momentum 0.95 nesterov)을 블록 안 2D 행렬(qkv/out/FFN)에만 쓰고 입력 projection·pos·head·norm·bias는 AdamW다. seed 평균 예측의 train 통계를 위해 각 seed의 train 구간 예측을 `f<k>_train.npz`로 저장한다(이전에는 재시작 시 seed 평균 계산이 실패했다).
 
+### 8.2 optimizer step 빈도: batch마다 vs K batch 누적 vs epoch당 1회 (branch `exp/grad-accum`)
+
+원래 코드는 과적합을 줄이려고 epoch 전체 gradient를 모아 epoch당 한 번만 step했다(P0에서 버그로 보고 batch마다 step으로 바꿨음). 이번에는 옛 혼입 요인(RoPE 버그, 층 공유) 없이 그 아이디어만 다시 비교했다. `grad_accum`: 1(기본, batch마다) | K(K batch 누적 후 step) | `"epoch"`(epoch 전체 누적 후 1회). 각 batch loss에 group 안 표본 비율을 곱해 누적 gradient가 group 전체의 평균 gradient와 같다(테스트로 확인). grad clip·EMA·LR schedule은 optimizer step 단위로 센다. `model/train.py`(config `grad_accum`)와 `scripts/vol_exp.TF.fit`/`pooled_exp.py --tf-grad-accum --tf-sched --tf-warmup --tf-min-lr-ratio`에 있고 기본값은 이전과 비트 단위로 같다(GPU에서 per-batch 기준 3 seed×3 fold val 이력 재현 확인).
+
+프로토콜은 8.1과 같다(64종목, `--earnings own`, W64 d64 2층, AdamW 고정 lr, bs 512). lr은 방식마다 val로만 골랐다. K=4/16/64는 seed 0, 3 fold val 평균(K=4: 1e-4 / K=16: 1.6e-3 / K=64: 1.6e-3, 격자 끝이면 한 칸 더 넓힘), epoch 방식은 fold 0 val(1e-3 0.4358, 3e-3 0.4387, 1e-2 0.4385, 3e-2 0.4377 → 1e-3, 최대 200 epoch, epoch당 val 1회, patience 15). 고른 설정을 3 seed(K=64는 val 최고라 5 seed)로 돌리고 test는 그 뒤에 한 번만 봤다. 전체: `runs/accum/report.md`(spec `runs/accum/spec.txt`, 실행 `runs/accum/queue{A,A2,B,B2,D}.sh`, val 요약 `runs/accum/valsum.py`).
+
+| 방식 | n | val | h7 MSE | h7 QLIKE | h30 MSE | h30 QLIKE | ΔMSE h7/h30 % (batch마다 단일 대비) | 개선 셀 | best까지 epoch / step | 초/fold/seed |
+|---|---|---|---|---|---|---|---|---|---|---|
+| HAR-X | 3 | - | 0.2666±0.0245 | 0.6379±0.0732 | 0.1351±0.0242 | 0.3295±0.0704 | +2.7 / +2.4 | 1/3 | - | - |
+| HGB (통합) | 3 | - | **0.2404±0.0163** | **0.5311±0.0476** | **0.1127±0.0125** | **0.2680±0.0390** | -7.2 / -13.6 | 3/3 | - | - |
+| a. batch마다(K=1) lr 1e-4, epoch당 val 4회, 단일 | 15 | 0.4406 | 0.2569±0.0194 | 0.5988±0.0616 | 0.1250±0.0194 | 0.2973±0.0539 | - | - | 0.52 / 690 | 58 |
+| a. 3 seed 앙상블 | 3 | - | 0.2535±0.0189 | 0.5924±0.0605 | 0.1216±0.0184 | 0.2910±0.0506 | -2.2 / -7.5 | 3/3 | - | 3×58 |
+| a. 5 seed 앙상블 | 3 | - | 0.2524±0.0190 | 0.5894±0.0601 | 0.1198±0.0183 | 0.2854±0.0491 | -2.7 / -8.9 | 3/3 | - | 5×58 |
+| b. epoch당 1 step(원래 방식) lr 1e-3, 단일 | 9 | 0.4370 | 0.2546±0.0196 | 0.5934±0.0610 | 0.1233±0.0184 | 0.2935±0.0501 | -1.1 / -2.6 | 8/9 | 49 / 49 | 1868 |
+| b. 3 seed 앙상블 | 3 | - | 0.2528±0.0197 | 0.5898±0.0611 | 0.1212±0.0184 | 0.2891±0.0497 | -2.5 / -7.9 | 3/3 | - | 3×1868 |
+| c. K=4 lr 1e-4, 단일 | 9 | 0.4394 | 0.2569±0.0201 | 0.6010±0.0635 | 0.1258±0.0204 | 0.3030±0.0578 | -0.2 / -0.8 | 6/9 | 1.22 / 419 | 159 |
+| c. K=16 lr 1.6e-3, 단일 | 9 | 0.4402 | 0.2553±0.0187 | 0.5952±0.0598 | 0.1232±0.0172 | 0.2941±0.0500 | -0.8 / -2.5 | 6/9 | 0.50 / 43 | 120 |
+| c. K=64 lr 1.6e-3, 단일 | 15 | 0.4372 | 0.2564±0.0208 | 0.5980±0.0618 | 0.1235±0.0187 | 0.2932±0.0504 | -0.2 / -1.1 | 10/15 | 1.77 / 38 | 186 |
+| d. K=64, 5 seed 앙상블 | 3 | - | 0.2535±0.0205 | 0.5924±0.0608 | 0.1205±0.0183 | 0.2870±0.0483 | -2.3 / -8.4 | 3/3 | - | 5×186 |
+
+(val = early stopping val loss 최솟값, fold×seed 평균. 초/fold/seed는 학습+예측 시간이며 b·c 일부는 GPU를 두 작업이 나눠 쓴 시간이라 단독 실행보다 길다. 단독 실행 기준 epoch 방식은 epoch당 약 17-25초 × 약 65 epoch.)
+
+- **단일 모델로는 epoch당 1 step이 가장 좋다(확인됨)**: batch마다 단일 대비 test MSE -1.1/-2.6%, QLIKE -1.2/-2.7%, 9셀 중 8셀 개선, val도 가장 좋은 축(0.4370 vs 0.4406). best까지 약 49 step(= 49 epoch)이고 그 뒤로는 천천히 나빠진다. 즉 noise 없는 full-batch step이 단일 모델의 seed 분산을 줄여 준다. K=16/64도 비슷한 방향이지만 더 작다(K=4는 차이 없음).
+- **앙상블끼리는 차이가 없다(확인됨)**: 같은 seed 수끼리 짝지은 bootstrap에서 epoch 방식 3 seed 앙상블 vs batch마다 3 seed 앙상블 ΔMSE h7/h30 -0.2%/-0.2%(p=0.38/0.72), K=64 5 seed 앙상블 vs batch마다 5 seed 앙상블 +0.5%/+0.7%(p=0.10/0.29). seed 앙상블이 이미 얻는 분산 감소와 겹친다(8.1의 정규화·증강과 같은 결론).
+- **비용**: epoch 방식은 fold·seed당 약 30분으로 batch마다(약 1분)의 약 30배다. 같은 시간이면 batch마다 앙상블 seed를 훨씬 많이 돌릴 수 있다.
+- **HGB와의 차이는 그대로다**: 가장 좋은 TF 앙상블도 HGB보다 h7/h30 MSE +5~9%, QLIKE +7~12%(p≤0.001).
+- **4종목 신호 Transformer(원래 아이디어를 쓰던 설정, `runs/experiments_sample.md`의 final_w32_wf: W32 d64 1층 drop0.3 bs64, signal loss만, 3 fold)**: batch마다(3 seed, 기존 결과 그대로 재현) val 목표 1.0839 / val F1 0.374 / test F1 0.366±0.011 / test B&H 대비 초과수익 -18.1%±26%p. epoch당 1 step(seed 1개, 최대 300 epoch, cosine)은 lr 3e-3이 val 목표로 선택됨(1.0807, lr 1e-3은 1.0853): test F1 0.357±0.028, 초과수익 -28.6%±34%p, best까지 16-69 step, 학습 시간 약 5배. 신호 쪽에서도 epoch당 1 step의 이득은 보이지 않는다(방향 edge 자체가 없음, 1절). 로그: `runs/accum/sig_{pb,ep_lr3e-3,ep_lr1e-3}.log`, 실행 `runs/accum/queueC.sh`.
+- **권장**: 기본값은 batch마다 step + epoch 안 early stopping + seed 앙상블로 유지한다. 단일 모델만 쓸 수 있다면 `grad_accum="epoch"`(lr 1e-3, epoch마다 val, patience 15)이 조금 더 안정적이지만 시간이 약 30배라 K=16/64(lr 1.6e-3)가 비용 대비 낫다. 원래 코드의 "epoch당 1 step"은 단일 모델 과적합을 실제로 줄였지만(추정: 그래서 소유자가 효과를 봤음), 앙상블을 쓰면 남는 이득은 잡음 수준이다.
+
 ## 9. 한계 (요약)
 
-비용은 회전당 5/10bp 고정, 슬리피지·세금 없음(현금 수익·차입 비용은 옵션, 기본 0), test 약 4.4년·3구간이라 ΔSharpe 0.2 정도는 검출하기 어렵다. 정책 선택 기준은 val Sharpe가 기본이고 Calmar/MDD 기준은 test에서 나아지지 않았다. HGB 하이퍼파라미터는 고정. Transformer 변동성 head는 64종목에서 epoch 안 early stopping + seed 앙상블로 HAR-X를 이기지만 여전히 HGB보다 나쁘고, 약 0.5 epoch 뒤 과적합한다(8.1절). 투자 조언이 아니다.
+비용은 회전당 5/10bp 고정, 슬리피지·세금 없음(현금 수익·차입 비용은 옵션, 기본 0), test 약 4.4년·3구간이라 ΔSharpe 0.2 정도는 검출하기 어렵다. 정책 선택 기준은 val Sharpe가 기본이고 Calmar/MDD 기준은 test에서 나아지지 않았다. HGB 하이퍼파라미터는 고정. Transformer 변동성 head는 64종목에서 epoch 안 early stopping + seed 앙상블로 HAR-X를 이기지만 여전히 HGB보다 나쁘고, 약 0.5 epoch 뒤 과적합한다(8.1절). epoch당 1 step(원래 방식)은 단일 모델만 조금 낫고 앙상블에서는 차이가 없다(8.2절). 투자 조언이 아니다.

@@ -1,0 +1,12 @@
+# label | run(s). All TF: 64 symbols, --earnings own, W64 d64 2 layers drop 0.1 wd 0.05 bs 512, AdamW const lr; lr per regime picked on val.
+HAR-X | uni_earn__harx
+HGB (pooled) | uni_earn__hgb
+a per-batch (K=1) lr 1e-4, val 4x/epoch, 5 seeds | seeds:g_base_s0__tf,g_base_s1__tf,g_base_s2__tf,g_base_s3__tf,g_base_s4__tf
+a per-batch, 5-seed ensemble | g_base_sens__tf
+a per-batch, 3-seed ensemble (s0-2, retrained bit-identical) | g_base3_sens__tf
+b epoch (1 step/epoch) lr 1e-3, val 1x/epoch, 3 seeds | seeds:a_ep_lr1e-3_s0__tf,a_ep_lr1e-3_s1__tf,a_ep_lr1e-3_s2__tf
+b epoch, 3-seed ensemble | a_ep_lr1e-3_sens__tf
+c K=4 lr 1e-4, 3 seeds | seeds:a_k4_lr1e-4_s0__tf,a_k4_lr1e-4_s1__tf,a_k4_lr1e-4_s2__tf
+c K=16 lr 1.6e-3, 3 seeds | seeds:a_k16_lr1.6e-3_s0__tf,a_k16_lr1.6e-3_s1__tf,a_k16_lr1.6e-3_s2__tf
+c K=64 lr 1.6e-3, 5 seeds | seeds:a_k64_lr1.6e-3_s0__tf,a_k64_lr1.6e-3_s1__tf,a_k64_lr1.6e-3_s2__tf,a_k64_lr1.6e-3_s3__tf,a_k64_lr1.6e-3_s4__tf
+d K=64, 5-seed ensemble | a_k64_lr1.6e-3_sens__tf
