@@ -95,7 +95,19 @@ def fold_bounds(n, fold, nf, ratios=(0.7, 0.15, 0.15)):
 
 # ------------------------------------------------------------------------------------------- models
 class TF:
-    def __init__(self, nin, nout, task, W=64, d=64, layers=2, heads=4, drop=0.1, seed=0, dev='cuda'):
+    """Small Transformer head over the last W bars (readout = last token).
+
+    Generalization options (defaults = the original model, bit-identical):
+      share=True, loops=k : weight-tied looped depth; the ``layers`` unique layers are applied k times in order
+                            (param count of ``layers`` layers, depth ``layers*k``).
+    ``fit`` options: opt='muon' (torch.optim.Muon on the 2D hidden matrices qkv/out/FFN, AdamW for the rest), wd,
+    ema (EMA-of-weights decay; val, early stopping and predictions use the EMA weights), noise (train-only Gaussian
+    input noise, sigma in train-std units, symbol dummies excluded), crop (min context fraction: each train batch
+    sees the last L~U[crop*W, W] bars, eval at W), symdrop (train-only probability of zeroing a sample's symbol
+    dummies), eval_every (val evaluations per epoch; patience counts evaluations)."""
+
+    def __init__(self, nin, nout, task, W=64, d=64, layers=2, heads=4, drop=0.1, seed=0, dev='cuda',
+                 share=False, loops=1):
         import torch, torch.nn as nn
         torch.manual_seed(seed); np.random.seed(seed)
         self.torch, self.dev, self.W, self.task, self.seed = torch, dev, W, task, seed
@@ -104,14 +116,26 @@ class TF:
             def __init__(s):
                 super().__init__()
                 s.inp = nn.Linear(nin, d); s.pos = nn.Parameter(torch.zeros(1, W, d))
-                el = nn.TransformerEncoderLayer(d, heads, 2 * d, drop, batch_first=True, norm_first=True)
-                s.enc = nn.TransformerEncoder(el, layers); s.norm = nn.LayerNorm(d); s.head = nn.Linear(d, nout)
+                mk = lambda: nn.TransformerEncoderLayer(d, heads, 2 * d, drop, batch_first=True, norm_first=True)
+                el = mk()
+                if share:
+                    s.blocks = nn.ModuleList([el] + [mk() for _ in range(layers - 1)]); s.loops = loops
+                else:
+                    s.enc = nn.TransformerEncoder(el, layers)
+                s.norm = nn.LayerNorm(d); s.head = nn.Linear(d, nout)
                 s.drop = nn.Dropout(drop)
 
             def forward(s, x):
-                h = s.enc(s.drop(s.inp(x) + s.pos))
+                h = s.drop(s.inp(x) + s.pos[:, s.pos.shape[1] - x.shape[1]:])
+                if share:
+                    for _ in range(s.loops):
+                        for b in s.blocks:
+                            h = b(h)
+                else:
+                    h = s.enc(h)
                 return s.head(s.norm(h[:, -1]))
         self.net = Net().to(dev)
+        self.pnet = self.net   # network used for val/predict (the EMA copy when fit(ema=...))
 
     def _batches(self, X, idx, bs, shuffle):
         torch = self.torch
@@ -140,47 +164,107 @@ class TF:
         for pos, xb, _ in X.batches(idx, bs, order):
             yield pos, xb
 
-    def fit(self, X, idx_tr, y_tr, idx_va, y_va, epochs=30, patience=4, lr=5e-4, bs=512):
+    def param_groups(self):
+        """(muon, adamw) parameter lists. Muon = 2D weight matrices inside the encoder blocks (stacked qkv
+        in_proj, out_proj, FFN linear1/linear2); AdamW = input projection (embedding), pos, head, norms, biases."""
+        mu, rest = [], []
+        for n, p in self.net.named_parameters():
+            (mu if p.ndim == 2 and n.startswith(('enc.', 'blocks.')) else rest).append(p)
+        return mu, rest
+
+    def _optimizers(self, opt, lr, wd, muon_lr):
+        torch = self.torch
+        if opt == 'adamw':
+            return [torch.optim.AdamW(self.net.parameters(), lr=lr, weight_decay=wd)]
+        mu, rest = self.param_groups()
+        if hasattr(torch.optim, 'Muon'):
+            muon = torch.optim.Muon(mu, lr=muon_lr, weight_decay=wd, momentum=0.95, nesterov=True, ns_steps=5,
+                                    adjust_lr_fn='match_rms_adamw')
+        else:
+            raise RuntimeError('torch.optim.Muon not available (needs torch >= 2.9)')
+        return [muon, torch.optim.AdamW(rest, lr=lr, weight_decay=wd)]
+
+    def fit(self, X, idx_tr, y_tr, idx_va, y_va, epochs=30, patience=4, lr=5e-4, bs=512, wd=0.05, opt='adamw',
+            muon_lr=None, ema=0.0, noise=0.0, crop=1.0, symdrop=0.0, sym_cols=None, eval_every=1):
         torch = self.torch; F = torch.nn.functional
-        opt = torch.optim.AdamW(self.net.parameters(), lr=lr, weight_decay=0.05)
+        opts = self._optimizers(opt, lr, wd, lr if muon_lr is None else muon_lr)
         ytr = torch.as_tensor(y_tr, dtype=torch.float32, device=self.dev)
         best, bad, state, hist = np.inf, 0, None, []
         self.train_secs, self.epoch_secs, self.train_loss = [], [], []
         cuda = str(self.dev).startswith('cuda')
+        if ema:
+            from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
+            self.pnet = AveragedModel(self.net, multi_avg_fn=get_ema_multi_avg_fn(ema), use_buffers=True)
+        aug = noise > 0 or crop < 1 or symdrop > 0
+        if aug:   # own generator: augmentation draws do not shift the dropout / init RNG streams
+            g = torch.Generator(device=self.dev); g.manual_seed(10_000 + self.seed)
+            sc = torch.zeros(self.net.inp.in_features, dtype=torch.bool, device=self.dev)
+            if sym_cols is not None and len(sym_cols):
+                sc[torch.as_tensor(np.asarray(sym_cols), device=self.dev)] = True
+            Lmin = min(self.W, max(2, int(round(crop * self.W))))
+        nb_ep = -(-len(idx_tr) // bs); k = max(1, min(int(eval_every), nb_ep))
+        at = {int(round(nb_ep * j / k)) for j in range(1, k + 1)}   # batch counts after which val is evaluated
+        self.evals_per_epoch = len(at); stop = False
         for ep in range(epochs):
             if cuda: torch.cuda.synchronize()
-            t0 = time.perf_counter(); lsum = torch.zeros((), device=self.dev); nb = 0
+            t0 = time.perf_counter(); lsum = torch.zeros((), device=self.dev); nb = 0; tval = 0.0
             self.net.train()
             for o, xb in self._batches(X, idx_tr, bs, True):
+                if aug:
+                    xb = xb.float()
+                    if crop < 1:
+                        L = int(torch.randint(Lmin, self.W + 1, (1,), generator=g, device=self.dev))
+                        xb = xb[:, self.W - L:]
+                    if noise > 0:
+                        xb = xb + noise * torch.randn(xb.shape, generator=g, device=self.dev) * (~sc)
+                    if symdrop > 0:
+                        drop_s = torch.rand(xb.shape[0], 1, 1, generator=g, device=self.dev) < symdrop
+                        xb = xb.masked_fill(drop_s & sc, 0.0)
                 out = self.net(xb); yb = ytr[torch.as_tensor(o, device=self.dev)]
                 m = ~torch.isnan(yb)
                 loss = (F.mse_loss(out[m], yb[m]) if self.task == 'vol'
                         else F.binary_cross_entropy_with_logits(out[m], yb[m]))
-                opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0); opt.step()
+                for op in opts:
+                    op.zero_grad()
+                loss.backward(); torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+                for op in opts:
+                    op.step()
+                if ema:
+                    self.pnet.update_parameters(self.net)
                 lsum += loss.detach(); nb += 1
+                if nb in at:
+                    if cuda: torch.cuda.synchronize()
+                    t1 = time.perf_counter(); vl = self._val_loss(X, idx_va, y_va); hist.append(vl)
+                    if vl < best - 1e-5:
+                        best, bad = vl, 0; self.best_ep = ep; self.best_eval = len(hist)
+                        state = {k_: v.detach().clone() for k_, v in self.pnet.state_dict().items()}
+                    else:
+                        bad += 1
+                    self.net.train(); tval += time.perf_counter() - t1
+                    if bad >= patience:
+                        stop = True; break
             if cuda: torch.cuda.synchronize()
-            self.train_secs.append(time.perf_counter() - t0); self.train_loss.append(float(lsum) / max(nb, 1))
-            pv = self.predict(X, idx_va, raw=True); yv = y_va
-            m = ~np.isnan(yv)
-            if self.task == 'vol':
-                vl = np.mean((pv[m] - yv[m]) ** 2)
-            else:
-                p = 1 / (1 + np.exp(-pv[m])); vl = -np.mean(yv[m] * np.log(p + 1e-7) + (1 - yv[m]) * np.log(1 - p + 1e-7))
-            hist.append(vl); self.epoch_secs.append(time.perf_counter() - t0)
-            if vl < best - 1e-5:
-                best, bad, state = vl, 0, {k: v.detach().clone() for k, v in self.net.state_dict().items()}; self.best_ep = ep
-            else:
-                bad += 1
-                if bad >= patience:
-                    break
-        self.net.load_state_dict(state); self.hist = hist
+            el = time.perf_counter() - t0
+            self.train_secs.append(el - tval); self.train_loss.append(float(lsum) / max(nb, 1)); self.epoch_secs.append(el)
+            if stop:
+                break
+        self.pnet.load_state_dict(state); self.hist = hist
+        self.best_epoch_frac = self.best_eval / self.evals_per_epoch   # epochs of training at the selected weights
         return self
 
+    def _val_loss(self, X, idx_va, yv):
+        pv = self.predict(X, idx_va, raw=True)
+        m = ~np.isnan(yv)
+        if self.task == 'vol':
+            return np.mean((pv[m] - yv[m]) ** 2)
+        p = 1 / (1 + np.exp(-pv[m])); return -np.mean(yv[m] * np.log(p + 1e-7) + (1 - yv[m]) * np.log(1 - p + 1e-7))
+
     def predict(self, X, idx, raw=False):
-        torch = self.torch; self.net.eval(); out = np.zeros((len(idx), self.net.head.out_features), np.float32)
+        torch = self.torch; net = self.pnet; net.eval()
+        out = np.zeros((len(idx), self.net.head.out_features), np.float32)
         with torch.no_grad():
             for o, xb in self._batches(X, idx, 4096, False):
-                out[o.cpu().numpy() if isinstance(o, torch.Tensor) else o] = self.net(xb).float().cpu().numpy()
+                out[o.cpu().numpy() if isinstance(o, torch.Tensor) else o] = net(xb).float().cpu().numpy()
         return out
 
 

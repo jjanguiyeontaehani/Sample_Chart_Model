@@ -100,7 +100,8 @@ def tf_stats(P, close, last, tr):
 
 
 TF_HP = ('tf_window', 'tf_dim', 'tf_layers', 'tf_drop', 'tf_lr', 'tf_bs', 'tf_epochs', 'tf_patience', 'gather_dtype',
-         'tf_shuffle')
+         'tf_shuffle', 'tf_share', 'tf_loops', 'tf_opt', 'tf_muon_lr', 'tf_wd', 'tf_ema', 'tf_noise', 'tf_crop',
+         'tf_symdrop', 'tf_eval_every')
 
 
 def run_tf(a, fr, syms, feats, bounds):
@@ -141,22 +142,27 @@ def run_tf(a, fr, syms, feats, bounds):
               f'({a.gather_dtype}), prep {prep_s:.0f}s, cpu peak {peak_rss_mb():.0f} MB', flush=True)
         fulls = []
         for k, tag in zip(a.tf_seeds, tags):
-            if os.path.exists(os.path.join(OUT, 'runs', tag, f'f{f}.npz')) and not a.force:   # resume
-                full = dict(np.load(os.path.join(OUT, 'runs', tag, f'f{f}.npz')))
-                fulls.append({s: np.r_[np.full((tr, len(Hs)), np.nan), full[s],
-                                       np.full((len(fr[s]) - L, len(Hs)), np.nan)] for s in syms})
+            rd = os.path.join(OUT, 'runs', tag)
+            if (os.path.exists(os.path.join(rd, f'f{f}.npz')) and os.path.exists(os.path.join(rd, f'f{f}_train.npz'))
+                    and not a.force):   # resume (the seed-mean's train-only stats need the train-range forecasts)
+                full, trp = dict(np.load(os.path.join(rd, f'f{f}.npz'))), dict(np.load(os.path.join(rd, f'f{f}_train.npz')))
+                fulls.append({s: np.r_[trp[s], full[s], np.full((len(fr[s]) - L, len(Hs)), np.nan)] for s in syms})
                 continue
             t1 = time.time(); torch.cuda.reset_peak_memory_stats()
-            m = V.TF(len(cols), len(Hs), 'vol', W=W, d=a.tf_dim, layers=a.tf_layers, drop=a.tf_drop, seed=k)
+            m = V.TF(len(cols), len(Hs), 'vol', W=W, d=a.tf_dim, layers=a.tf_layers, drop=a.tf_drop, seed=k,
+                     share=a.tf_share, loops=a.tf_loops)
             m.shuffle_mode = a.tf_shuffle
             m.fit(G, st_tr, (y_tr - ym) / ys, st_va, (y_va - ym) / ys, epochs=a.tf_epochs, patience=a.tf_patience,
-                  lr=a.tf_lr, bs=a.tf_bs)
+                  lr=a.tf_lr, bs=a.tf_bs, wd=a.tf_wd, opt=a.tf_opt, muon_lr=a.tf_muon_lr, ema=a.tf_ema,
+                  noise=a.tf_noise, crop=a.tf_crop, symdrop=a.tf_symdrop, sym_cols=np.flatnonzero(symc),
+                  eval_every=a.tf_eval_every)
             o = m.predict(G, st_all) * ys + ym
             full = {s: np.full((len(fr[s]), len(Hs)), np.nan) for s in syms}
             for i, s in enumerate(syms):
                 q = sym_all == i; full[s][t_all[q]] = o[q]
             fulls.append(full)
-            info = {'best_ep': m.best_ep, 'val_hist': m.hist, 'train_loss': m.train_loss, 'epoch_secs': m.epoch_secs,
+            info = {'best_ep': m.best_ep, 'best_epoch_frac': m.best_epoch_frac, 'evals_per_epoch': m.evals_per_epoch,
+                    'n_params': int(sum(p.numel() for p in m.net.parameters())), 'val_hist': m.hist, 'train_loss': m.train_loss, 'epoch_secs': m.epoch_secs,
                     'train_secs': m.train_secs, 'n_train': int(len(st_tr)),
                     'samples_per_s': float(len(st_tr) * len(m.train_secs) / sum(m.train_secs)),
                     'gpu_peak_mb': torch.cuda.max_memory_allocated() / 2 ** 20, 'cpu_peak_mb': peak_rss_mb(),
@@ -175,6 +181,7 @@ def run_tf(a, fr, syms, feats, bounds):
 def _save_tf(a, tag, f, b, full, fr, feats, syms, info, secs):
     tr, va, L = b; d = os.path.join(OUT, 'runs', tag); os.makedirs(d, exist_ok=True)
     np.savez_compressed(os.path.join(d, f'f{f}.npz'), **{s: full[s][tr:L].astype(np.float32) for s in syms})
+    np.savez_compressed(os.path.join(d, f'f{f}_train.npz'), **{s: full[s][:tr].astype(np.float32) for s in syms})
     stats = {s: tf_stats(full[s], fr[s]['close'].values, feats[s]['last'].values, tr) for s in syms}
     json.dump({'tag': a.tag, 'method': 'tf', 'set': a.set, 'train': 'pooled', 'fold': f, 'bounds': [tr, va, L],
                'target_norm': 'global', 'feat_norm': 'global', 'commonality': a.commonality, 'earnings': a.earnings,
@@ -453,6 +460,17 @@ def main():
     t.add_argument('--tf-patience', type=int, default=4)
     t.add_argument('--tf-shuffle', choices=['numpy', 'device'], default='numpy')
     t.add_argument('--gather-dtype', choices=['fp32', 'bf16'], default='fp32')
+    t.add_argument('--tf-share', action='store_true', help='weight-tied looped depth (the --tf-layers unique layers)')
+    t.add_argument('--tf-loops', type=int, default=1, help='with --tf-share: times the shared layers are applied')
+    t.add_argument('--tf-opt', choices=['adamw', 'muon'], default='adamw',
+                   help='muon = torch.optim.Muon on 2D hidden matrices (qkv/out/FFN), AdamW for the rest')
+    t.add_argument('--tf-muon-lr', type=float, default=None, help='Muon lr (match_rms_adamw scaling); default --tf-lr')
+    t.add_argument('--tf-wd', type=float, default=0.05)
+    t.add_argument('--tf-ema', type=float, default=0.0, help='EMA-of-weights decay (0 = off), e.g. 0.999')
+    t.add_argument('--tf-noise', type=float, default=0.0, help='train-only Gaussian input noise (train-std units)')
+    t.add_argument('--tf-crop', type=float, default=1.0, help='train-only random context crop, min fraction of W')
+    t.add_argument('--tf-symdrop', type=float, default=0.0, help='train-only prob. of zeroing the symbol dummies')
+    t.add_argument('--tf-eval-every', type=int, default=1, help='val evaluations per epoch (patience counts evals)')
     p = sub.add_parser('report')
     p.add_argument('--spec', required=True, help='lines "label | run_tag__method"')
     p.add_argument('--ref', nargs='*', default=['harx'], help='overlay Sharpe-test references')
