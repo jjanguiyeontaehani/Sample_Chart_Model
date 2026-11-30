@@ -6,3 +6,37 @@ init alpha 0.25 | ip_a0.25 | 0
 init alpha 0.1 | ip_a0.1 | 0
 head zero | ip_hz | 0
 res scale | ip_rs | 0
+init alpha 0.25 (3 seeds) | ip_a0.25 | 0 1 2
+init alpha 0.1 (3 seeds) | ip_a0.1 | 0 1 2
+init alpha 0.5 (3 seeds) | ip_a0.5 | 0 1 2
+default (g_base, seeds 0-2) | g_base | 0 1 2
+a0.25 lr 2e-4 | ip_a0.25_lr2e-4 | 0
+a0.25 lr 5e-5 | ip_a0.25_lr5e-5 | 0
+a0.25 wd 0.2 | ip_a0.25_wd0.2 | 0
+a0.25 cosine (wu 5%, floor 0.1) | ip_a0.25_cos | 0
+a0.25 + res scale | ip_a0.25_rs | 0
+a0.25 d32 | m_d32 | 0
+a0.25 d128 | m_d128 | 0
+a0.25 L1 | m_L1 | 0
+a0.25 L3 | m_L3 | 0
+a0.25 h2 | m_h2 | 0
+a0.25 h8 | m_h8 | 0
+a0.25 ff4 | m_ff4 | 0
+a0.25 W32 | m_W32 | 0
+a0.25 W100 | m_W100 | 0
+a0.25 drop0 | m_drop0 | 0
+a0.25 drop2 | m_drop2 | 0
+a0.25 adrop0 | m_adrop0 | 0
+a0.25 bs256 | m_bs256 | 0
+a0.25 bs1024 | m_bs1024 | 0
+a0.25 beta2 0.95 | o_b95 | 0
+a0.25 beta2 0.99 | o_b99 | 0
+a0.25 beta1 0.8 | o_b1_08 | 0
+a0.25 eps 1e-6 | o_eps6 | 0
+a0.25 no grad clip | o_noclip | 0
+a0.25 clip 0.25 | o_clip025 | 0
+a0.25 Muon 1e-4 | o_muon | 0
+a0.25 linear decay (wu 2%) | o_lin | 0
+a0.25 loss QLIKE | l_qlike | 0
+a0.25 loss Huber 1.0 | l_huber1 | 0
+a0.25 loss Huber 0.5 | l_huber05 | 0

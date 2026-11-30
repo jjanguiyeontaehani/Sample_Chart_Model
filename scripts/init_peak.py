@@ -76,6 +76,7 @@ def metrics(r):
     out = {'early_best': eb[1], 'early_best_step': eb[0], 'mem_step': mem,
            'peak': peak[1] if peak else None, 'peak_step': peak[0] if peak else None,
            'peak_height': max(0.0, peak[1] - eb[1]) if peak else 0.0,
+           'rise': max([v[1] for v in vals if v[0] > eb[0]], default=eb[1]) - eb[1],
            'final': vals[-1][1], 'steps': steps[-1], 'w0': wn[steps[0]], 'w_mem': w_mem, 'w_end': wn[steps[-1]],
            'secs': s.get('secs')}
     for k in ('test_best', 'test_final'):
@@ -125,17 +126,18 @@ def analyze_main(a):
         ar = r['args']; groups.setdefault((ar['target'], ar['set']), []).append((r, metrics(r)))
     lines = ['# init / lr peak sweep: leaderboard (validation only; test only where marked)', '',
              'early best = min val loss up to memorization; peak height = max val after memorization - early best '
-             '(0 = never memorized in the run); w = weight norm at start / memorization / end.', '']
+             '(0 = never memorized in the run); rise after best = max val after the early-best step - early best (also when '
+             'never memorized); w = weight norm at start / memorization / end.', '']
     for (tgt, st), rows in sorted(groups.items()):
         rows.sort(key=lambda x: (x[1]['early_best'], x[1]['peak_height']))
         lines += [f'## {tgt} / {st} ({len(rows)} runs)', '',
-                  '| # | setting | early best (step) | mem step | peak (step) | peak height | final | w0 / w_mem / w_end | '
-                  'steps | secs | test@best |', '|---|---|---|---|---|---|---|---|---|---|---|']
+                  '| # | setting | early best (step) | mem step | peak (step) | peak height | rise after best | final | '
+                  'w0 / w_mem / w_end | steps | secs | test@best |', '|---|---|---|---|---|---|---|---|---|---|---|---|']
         for i, (r, m) in enumerate(rows, 1):
             tb = m.get('test_best')
             tbs = '-' if not tb else ' / '.join(f'{k[5:]} {v:.4f}' for k, v in tb.items())
             lines.append(f"| {i} | {setting(r['args'])} | {m['early_best']:.4f} ({m['early_best_step']}) | "
-                         f"{fmt(m['mem_step'])} | {fmt(m['peak'])} ({fmt(m['peak_step'])}) | {m['peak_height']:.4f} | "
+                         f"{fmt(m['mem_step'])} | {fmt(m['peak'])} ({fmt(m['peak_step'])}) | {m['peak_height']:.4f} | {m['rise']:.4f} | "
                          f"{m['final']:.4f} | {m['w0']:.1f} / {m['w_mem']:.1f} / {m['w_end']:.1f} | {m['steps']} | "
                          f"{fmt(m['secs'], 0)} | {tbs} |")
         lines.append('')

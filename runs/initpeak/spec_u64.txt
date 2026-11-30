@@ -1,0 +1,25 @@
+# stage 3: u64 (64 symbols, train 2 y, minibatch 8192 (full batch 32k ran out of GPU memory with other jobs)) confirmation, 3k steps, wd 1.0, val only
+vol_u64_a1_lr1e-3 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 1 --lr 1e-3 --warmup 100
+vol_u64_a0.25_lr1e-3 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.25 --lr 1e-3 --warmup 100
+vol_u64_a0.1_lr1e-3 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 100
+vol_u64_a1_lr3e-4 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 1 --lr 3e-4 --warmup 100
+vol_u64_a0.1_lr1e-3_wu1000 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 1000
+vol_u64_a1_lr1e-3_wu1000 | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 1 --lr 1e-3 --warmup 1000
+vol_u64_a0.1_lr1e-3_hz_rs | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 100 --head-zero --res-scale
+vol_u64_a0.1_lr1e-3_cos | --target vol --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 100 --sched cosine
+sig_u64_a1_lr1e-3 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 1 --lr 1e-3 --warmup 100
+sig_u64_a0.25_lr1e-3 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.25 --lr 1e-3 --warmup 100
+sig_u64_a0.1_lr1e-3 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 100
+sig_u64_a1_lr3e-4 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 1 --lr 3e-4 --warmup 100
+sig_u64_a0.1_lr1e-3_wu1000 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 1000
+sig_u64_a1_lr1e-3_wu1000 | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 1 --lr 1e-3 --warmup 1000
+sig_u64_a0.1_lr1e-3_hz_rs | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 100 --head-zero --res-scale
+sig_u64_a0.1_lr1e-3_cos | --target sig --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 100 --sched cosine
+ret_u64_a1_lr1e-3 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 1 --lr 1e-3 --warmup 100
+ret_u64_a0.25_lr1e-3 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.25 --lr 1e-3 --warmup 100
+ret_u64_a0.1_lr1e-3 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 100
+ret_u64_a1_lr3e-4 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 1 --lr 3e-4 --warmup 100
+ret_u64_a0.1_lr1e-3_wu1000 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 1000
+ret_u64_a1_lr1e-3_wu1000 | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 1 --lr 1e-3 --warmup 1000
+ret_u64_a0.1_lr1e-3_hz_rs | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 100 --head-zero --res-scale
+ret_u64_a0.1_lr1e-3_cos | --target ret --set u64 --years 2 --steps 3000 --n-log 60 --no-test --ckpt-every 3000 --wd 1.0 --bs 8192 --eval-bs 4096 --init-scale 0.1 --lr 1e-3 --warmup 100 --sched cosine
