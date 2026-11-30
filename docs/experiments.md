@@ -242,6 +242,14 @@ GPU 연산이 병목이라 loader 차이는 3% 이내다. 64종목에서는 gath
 - **4종목 신호 Transformer(원래 아이디어를 쓰던 설정, `runs/experiments_sample.md`의 final_w32_wf: W32 d64 1층 drop0.3 bs64, signal loss만, 3 fold)**: batch마다(3 seed, 기존 결과 그대로 재현) val 목표 1.0839 / val F1 0.374 / test F1 0.366±0.011 / test B&H 대비 초과수익 -18.1%±26%p. epoch당 1 step(seed 1개, 최대 300 epoch, cosine)은 lr 3e-3이 val 목표로 선택됨(1.0807, lr 1e-3은 1.0853): test F1 0.357±0.028, 초과수익 -28.6%±34%p, best까지 16-69 step, 학습 시간 약 5배. 신호 쪽에서도 epoch당 1 step의 이득은 보이지 않는다(방향 edge 자체가 없음, 1절). 로그: `runs/accum/sig_{pb,ep_lr3e-3,ep_lr1e-3}.log`, 실행 `runs/accum/queueC.sh`.
 - **권장**: 기본값은 batch마다 step + epoch 안 early stopping + seed 앙상블로 유지한다. 단일 모델만 쓸 수 있다면 `grad_accum="epoch"`(lr 1e-3, epoch마다 val, patience 15)이 조금 더 안정적이지만 시간이 약 30배라 K=16/64(lr 1.6e-3)가 비용 대비 낫다. 원래 코드의 "epoch당 1 step"은 단일 모델 과적합을 실제로 줄였지만(추정: 그래서 소유자가 효과를 봤음), 앙상블을 쓰면 남는 이득은 잡음 수준이다.
 
+### 8.3 grokking (지연 일반화) 시험 — 보류 중 (branch `exp/grokking`)
+
+작은 Transformer(2층 d32, W16)를 강한 weight decay, full batch, 고정 lr 1e-3으로 최대 100k step 학습했다. early stopping은 쓰지 않았고 val은 log 간격으로 봤다(`scripts/grokking.py`, 전체 결과는 `runs/grok/report.md`).
+
+- **대조군 modular addition(a+b mod 97)은 grokking을 재현했다(확인됨)**: train 30%·wd 1.0에서 152 step에 외우고 26,886 step에 val acc 0.99. 50%에서는 207 → 2,647 step. wd 0이면 30k step까지 val acc 0.29에 머문다.
+- **주식 4종목(fold 2, train 2년, 일봉 결정 시점)에서는 지연 일반화가 없다(확인됨, 이 설정 한정)**: vol은 약 180 step에 외운다. val은 초기 최소 0.62(step 83-86) → 암기 뒤 약 1.05 → 후반 0.70-0.76까지만 회복하고, 이 회복은 wd 0에서도 생긴다. sig(삼중 장벽 k=0.5)는 val CE가 암기 뒤 폭발하고 회복하지 않는다. 늦은 모델의 test는 초기 best보다 나쁘다(vol MSE 0.385 vs 0.320, 같은 행 HGB 0.307, 기존 HGB 0.274).
+- **보류 사유와 남은 일**: 소유자 결정으로 초기 val 봉우리를 줄이는 init/lr 설정을 먼저 한다. 16·64종목 run, `ret`(미래 log 수익률) 격자, 300k step 연장이 남았다. `vol_s4_wd1_ck`, `sig_s4_wd1_ck`, `ret_s4_wd1`은 30k step 체크포인트(`checkpoints/grok/<name>/last.pt`)에서 멈췄다. 같은 인자에 `--resume <name> --steps 300000`을 붙이면 이어서 돈다. 예: `python scripts/grokking.py stock --target vol --set s4 --years 2 --wd 1.0 --steps 300000 --ckpt-every 10000 --name vol_s4_wd1_ck --resume vol_s4_wd1_ck`. 인자나 데이터 fingerprint가 다르면 실패한다. 재개 결과가 끊지 않은 학습과 같은지 CPU 테스트와 GPU에서 확인했다.
+
 ## 9. 한계 (요약)
 
 비용은 회전당 5/10bp 고정, 슬리피지·세금 없음(현금 수익·차입 비용은 옵션, 기본 0), test 약 4.4년·3구간이라 ΔSharpe 0.2 정도는 검출하기 어렵다. 정책 선택 기준은 val Sharpe가 기본이고 Calmar/MDD 기준은 test에서 나아지지 않았다. HGB 하이퍼파라미터는 고정. Transformer 변동성 head는 64종목에서 epoch 안 early stopping + seed 앙상블로 HAR-X를 이기지만 여전히 HGB보다 나쁘고, 약 0.5 epoch 뒤 과적합한다(8.1절). epoch당 1 step(원래 방식)은 단일 모델만 조금 낫고 앙상블에서는 차이가 없다(8.2절). 투자 조언이 아니다.
