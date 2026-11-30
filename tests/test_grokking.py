@@ -117,3 +117,15 @@ def test_ret_target_metrics(tmp_path, monkeypatch):
     h = r['hist'][-1]
     assert {'train_r2', 'val_r2', 'val_dacc'} <= set(h) and 0 <= h['val_dacc'] <= 1
     assert 'val_dacc' in r['summary'] and 'test_dacc' in r['summary']['test_best']
+
+
+def test_no_test_then_test_only(tmp_path, monkeypatch):
+    """--no-test leaves test untouched; --test-only later evaluates it from the checkpoint, equal to a normal run."""
+    _patch(monkeypatch, tmp_path)
+    ref = _stock(tmp_path, 'ref', 120)
+    r = _stock(tmp_path, 'nt', 120, '--no-test', '--ckpt-every', '120')
+    assert 'test_best' not in r['summary']
+    t = _stock(tmp_path, 'nt', 120, '--ckpt-every', '120', '--test-only')
+    for k in ('test_best', 'test_final'):
+        assert abs(t['summary'][k]['test_loss'] - ref['summary'][k]['test_loss']) < 1e-6
+    assert t['hist'] == r['hist']

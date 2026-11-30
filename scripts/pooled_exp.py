@@ -101,7 +101,8 @@ def tf_stats(P, close, last, tr):
 
 TF_HP = ('tf_window', 'tf_dim', 'tf_layers', 'tf_drop', 'tf_lr', 'tf_bs', 'tf_epochs', 'tf_patience', 'gather_dtype',
          'tf_shuffle', 'tf_share', 'tf_loops', 'tf_opt', 'tf_muon_lr', 'tf_wd', 'tf_ema', 'tf_noise', 'tf_crop',
-         'tf_symdrop', 'tf_eval_every', 'tf_grad_accum', 'tf_sched', 'tf_warmup', 'tf_min_lr_ratio')
+         'tf_symdrop', 'tf_eval_every', 'tf_grad_accum', 'tf_sched', 'tf_warmup', 'tf_min_lr_ratio',
+         'tf_init_scale', 'tf_head_zero', 'tf_res_scale')
 
 
 def _accum(v):
@@ -160,7 +161,8 @@ def run_tf(a, fr, syms, feats, bounds):
                 continue
             t1 = time.time(); torch.cuda.reset_peak_memory_stats()
             m = V.TF(len(cols), len(Hs), 'vol', W=W, d=a.tf_dim, layers=a.tf_layers, drop=a.tf_drop, seed=k,
-                     share=a.tf_share, loops=a.tf_loops)
+                     share=a.tf_share, loops=a.tf_loops, init_scale=a.tf_init_scale, head_zero=a.tf_head_zero,
+                     res_scale=a.tf_res_scale)
             m.shuffle_mode = a.tf_shuffle
             m.fit(G, st_tr, (y_tr - ym) / ys, st_va, (y_va - ym) / ys, epochs=a.tf_epochs, patience=a.tf_patience,
                   lr=a.tf_lr, bs=a.tf_bs, wd=a.tf_wd, opt=a.tf_opt, muon_lr=a.tf_muon_lr, ema=a.tf_ema,
@@ -489,6 +491,9 @@ def main():
                    help='LR schedule per optimizer step (cosine: linear warmup + cosine over epochs x steps/epoch)')
     t.add_argument('--tf-warmup', type=float, default=0.0, help='warmup fraction of the planned optimizer steps')
     t.add_argument('--tf-min-lr-ratio', type=float, default=0.0, help='cosine floor as a fraction of the lr')
+    t.add_argument('--tf-init-scale', type=float, default=1.0, help='init alpha: x all >=2-D weights except pos')
+    t.add_argument('--tf-head-zero', action='store_true', help='zero-init the output head')
+    t.add_argument('--tf-res-scale', action='store_true', help='residual out-projections x 1/sqrt(2 layers) at init')
     p = sub.add_parser('report')
     p.add_argument('--spec', required=True, help='lines "label | run_tag__method"')
     p.add_argument('--ref', nargs='*', default=['harx'], help='overlay Sharpe-test references')

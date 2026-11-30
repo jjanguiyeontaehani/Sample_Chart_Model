@@ -100,6 +100,9 @@ class TF:
     Generalization options (defaults = the original model, bit-identical):
       share=True, loops=k : weight-tied looped depth; the ``layers`` unique layers are applied k times in order
                             (param count of ``layers`` layers, depth ``layers*k``).
+      init_scale=alpha, head_zero, res_scale : opt-in init rescaling after the default init
+                            (``model/init_scale.rescale_init``: all >=2-D weights except pos x alpha; zero output head;
+                            residual out-projections x 1/sqrt(2 * n_layers)).
     ``fit`` options: opt='muon' (torch.optim.Muon on the 2D hidden matrices qkv/out/FFN, AdamW for the rest), wd,
     ema (EMA-of-weights decay; val, early stopping and predictions use the EMA weights), noise (train-only Gaussian
     input noise, sigma in train-std units, symbol dummies excluded), crop (min context fraction: each train batch
@@ -112,7 +115,7 @@ class TF:
     ``warmup`` x planned steps, then cosine to ``min_lr_ratio`` x lr at epochs x steps_per_epoch)."""
 
     def __init__(self, nin, nout, task, W=64, d=64, layers=2, heads=4, drop=0.1, seed=0, dev='cuda',
-                 share=False, loops=1):
+                 share=False, loops=1, init_scale=1.0, head_zero=False, res_scale=False):
         import torch, torch.nn as nn
         torch.manual_seed(seed); np.random.seed(seed)
         self.torch, self.dev, self.W, self.task, self.seed = torch, dev, W, task, seed
@@ -139,7 +142,11 @@ class TF:
                 else:
                     h = s.enc(h)
                 return s.head(s.norm(h[:, -1]))
-        self.net = Net().to(dev)
+        self.net = Net()
+        if init_scale != 1.0 or head_zero or res_scale:   # opt-in (model/init_scale.py); defaults untouched
+            from init_scale import rescale_init
+            rescale_init(self.net, init_scale, head_zero, res_scale)
+        self.net = self.net.to(dev)
         self.pnet = self.net   # network used for val/predict (the EMA copy when fit(ema=...))
 
     def _batches(self, X, idx, bs, shuffle):

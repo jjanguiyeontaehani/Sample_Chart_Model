@@ -54,9 +54,28 @@ def log_steps(n_steps, n_points=150):
     return [int(x) for x in s if 1 <= x <= n_steps]
 
 
-def lr_at(step, lr, warmup):
-    """Linear warmup over ``warmup`` steps (step counted from 1), then constant."""
-    return lr * min(1.0, step / warmup) if warmup > 0 else lr
+def lr_at(step, lr, warmup, sched='const', total=None, min_ratio=0.0):
+    """Linear warmup over ``warmup`` steps (step counted from 1), then constant (``sched='const'``) or cosine from lr
+    to ``min_ratio`` x lr at step ``total`` (``'cosine'``)."""
+    if warmup > 0 and step < warmup:
+        return lr * step / warmup
+    if sched == 'cosine' and total:
+        pr = min(1.0, (step - warmup) / max(1, total - warmup))
+        return lr * (min_ratio + (1 - min_ratio) * 0.5 * (1 + np.cos(np.pi * pr)))
+    return lr
+
+
+def init_net(net, a):
+    """Opt-in init rescaling (``model/init_scale.rescale_init``); a no-op with the defaults."""
+    if (getattr(a, 'init_scale', 1.0) != 1.0 or getattr(a, 'head_zero', False) or getattr(a, 'res_scale', False)
+            or getattr(a, 'emb_std', None)):
+        from init_scale import rescale_init
+        rescale_init(net, a.init_scale, a.head_zero, a.res_scale, a.emb_std)
+    return net
+
+
+def sched_lr(step, a):
+    return lr_at(step, a.lr, a.warmup, getattr(a, 'sched', 'const'), a.steps, getattr(a, 'min_lr_ratio', 0.0))
 
 
 def memorization_step(hist, key, thr, higher=True):
@@ -172,13 +191,13 @@ def run_modadd(a):
     torch.manual_seed(a.seed); dev = a.device
     Xtr, ytr, Xva, yva = modadd_data(a.p, a.frac, a.seed)
     Xtr, ytr, Xva, yva = (torch.as_tensor(v, device=dev) for v in (Xtr, ytr, Xva, yva))
-    net = TinyTF(vocab=a.p + 1, nout=a.p, seq=3, d=a.dim, layers=a.layers, heads=4).to(dev)
+    net = init_net(TinyTF(vocab=a.p + 1, nout=a.p, seq=3, d=a.dim, layers=a.layers, heads=4), a).to(dev)
     graph = a.graph and dev.startswith('cuda')
     opt = make_opt(net, a.lr, a.wd, capturable=graph)
     stepper = Stepper(net, opt, lambda X_, y_: F.cross_entropy(net(X_), y_), [Xtr, ytr], graph)
     hist, logset, t0, done_at = [], set(log_steps(a.steps)), time.time(), None
     for step in range(1, a.steps + 1):
-        stepper(lr_at(step, a.lr, a.warmup))
+        stepper(sched_lr(step, a))
         if step in logset or step % 1000 == 0:
             with torch.no_grad():
                 lt = net(Xtr); lv = net(Xva)
@@ -246,7 +265,7 @@ def stock_data(a):
 
 
 RESUME_KEYS = ('target', 'set', 'years', 'fold', 'window', 'dim', 'layers', 'bs', 'lr', 'wd', 'warmup', 'seed',
-               'amp', 'ret_h', 'n_log')
+               'amp', 'ret_h', 'n_log', 'init_scale', 'head_zero', 'res_scale', 'emb_std', 'sched', 'min_lr_ratio')
 
 
 def data_fingerprint(D, ym, ys):
@@ -316,7 +335,7 @@ def run_stock(a):
     def X(ix):
         return B[ix[:, 0, None], ix[:, 1, None] + ar[None]]
     nout = 1 if reg else 3
-    net = TinyTF(nin=D['n_feat'], nout=nout, seq=a.window, d=a.dim, layers=a.layers, heads=4).to(dev)
+    net = init_net(TinyTF(nin=D['n_feat'], nout=nout, seq=a.window, d=a.dim, layers=a.layers, heads=4), a).to(dev)
     graph = a.graph and dev.startswith('cuda')
     opt = make_opt(net, a.lr, a.wd, capturable=graph)
 
@@ -350,8 +369,9 @@ def run_stock(a):
     fp = data_fingerprint(D, ym, ys)
     hist, t0, step0, prev_secs = [], time.time(), 0, 0.0
     best, best_state, best_step, perm, pos = None, None, None, None, ntr
-    if a.resume:
-        path = os.path.join(ckpt_dir(a.resume), 'last.pt')
+    test_only = getattr(a, 'test_only', False)
+    if a.resume or test_only:
+        path = os.path.join(ckpt_dir(a.resume or a.name), 'last.pt')
         if not os.path.exists(path):
             raise SystemExit(f'resume: no checkpoint at {path}')
         ck = torch.load(path, map_location=dev, weights_only=False)
@@ -361,14 +381,19 @@ def run_stock(a):
             raise SystemExit('resume: arguments differ from the checkpoint -> ' + '; '.join(bad))
         if ck['fingerprint'] != fp:
             raise SystemExit('resume: data split / targets differ from the checkpoint (fingerprint mismatch)')
-        if a.steps <= ck['step']:
+        if getattr(a, 'sched', 'const') != 'const' and not test_only:
+            raise SystemExit('resume: only the constant-lr schedule can be extended (cosine is planned over --steps)')
+        if test_only:
+            a.steps = ck['step']
+        elif a.steps <= ck['step']:
             raise SystemExit(f'resume: --steps {a.steps} must exceed the checkpoint step {ck["step"]}')
         net.load_state_dict(ck['model']); opt.load_state_dict(ck['opt'])
         hist, best, best_step, step0 = ck['hist'], ck['best'], ck['best_step'], ck['step']
         best_state = ck['best_state']; prev_secs = ck['secs']
         perm = ck['perm'].to(dev) if ck['perm'] is not None else None; pos = ck['pos']
         set_rng_state(ck['rng'])
-        print(f'[{a.name}] resumed from {path} at step {step0} -> {a.steps}', flush=True)
+        print(f'[{a.name}] {"test only" if test_only else "resumed"} from {path} at step {step0} -> {a.steps}',
+              flush=True)
     # log grid of the (new) total; on resume only the steps after the checkpoint
     logset = {s_ for s_ in log_steps(a.steps, a.n_log) if s_ > step0}
     cdir = os.path.join(CKPT, a.name)
@@ -378,7 +403,8 @@ def run_stock(a):
                      'best_step': best_step, 'best_state': best_state, 'perm': perm, 'pos': pos, 'rng': rng_state(),
                      'args': vars(a), 'fingerprint': fp, 'syms': D['syms'], 'bounds': D['bounds'],
                      'ranges': D['ranges'], 'secs': prev_secs + time.time() - t0,
-                     'lr_schedule': {'kind': 'linear warmup then constant', 'lr': a.lr, 'warmup': a.warmup}},
+                     'lr_schedule': {'kind': f'linear warmup then {getattr(a, "sched", "const")}', 'lr': a.lr,
+                                     'warmup': a.warmup, 'min_lr_ratio': getattr(a, 'min_lr_ratio', 0.0)}},
                     os.path.join(cdir, 'last.pt'))
     full = bs >= ntr
     bufs = ([X(tens['train']), T['train']] if full else
@@ -387,12 +413,12 @@ def run_stock(a):
                       (lambda ix_, y_: loss_fn(fwd(net, X(ix_)), y_)), bufs, graph)
     for step in range(step0 + 1, a.steps + 1):
         if full:
-            loss = stepper(lr_at(step, a.lr, a.warmup))
+            loss = stepper(sched_lr(step, a))
         else:
             if pos + bs > ntr:
                 perm, pos = torch.randperm(ntr, device=dev), 0
             sel = perm[pos:pos + bs]; pos += bs
-            loss = stepper(lr_at(step, a.lr, a.warmup), tens['train'][sel], T['train'][sel])
+            loss = stepper(sched_lr(step, a), tens['train'][sel], T['train'][sel])
         if step in logset:
             r = {'step': step, 'batch_loss': loss.item()}
             r.update(evaluate('train')[0]); r.update(evaluate('val')[0])
@@ -418,9 +444,9 @@ def run_stock(a):
         summ['val_acc'] = curve_summary(hist, 'val_acc', mem, lower_is_better=False)
     if a.target == 'ret':
         summ['val_dacc'] = curve_summary(hist, 'val_dacc', mem, lower_is_better=False)
-    # test only at the best-val and the final checkpoint
+    # test only at the best-val and the final checkpoint (--no-test: not at all; --test-only later from the checkpoint)
     final_state = copy.deepcopy(net.state_dict()); preds = {}
-    for name, st in (('best', best_state), ('final', final_state)):
+    for name, st in (() if getattr(a, 'no_test', False) else (('best', best_state), ('final', final_state))):
         net.load_state_dict(st); r, o = evaluate('test')
         preds[name] = o.cpu().numpy()
         summ[f'test_{name}'] = r
@@ -428,9 +454,10 @@ def run_stock(a):
     summ['best_step'] = best_step
     summ['secs'] = prev_secs + time.time() - t0
     summ['resumed_from'] = step0 or None
-    d = os.path.join(OUT, 'preds'); os.makedirs(d, exist_ok=True)
-    np.savez_compressed(os.path.join(d, f'{a.name}.npz'), idx=D['idx']['test'], ym=ym, ys=ys,
-                        **{f'pred_{k}': v for k, v in preds.items()})
+    if preds:
+        d = os.path.join(OUT, 'preds'); os.makedirs(d, exist_ok=True)
+        np.savez_compressed(os.path.join(d, f'{a.name}.npz'), idx=D['idx']['test'], ym=ym, ys=ys,
+                            **{f'pred_{k}': v for k, v in preds.items()})
     save(a, {'kind': 'stock', 'args': vars(a), 'syms': D['syms'], 'bounds': D['bounds'], 'ranges': D['ranges'],
              'n': {k: len(v) for k, v in D['idx'].items()}, 'hist': hist, 'summary': summ})
     print(json.dumps(summ, default=float), flush=True)
@@ -495,13 +522,14 @@ def report_main(a):
         pk = max(post, key=lambda x: x['val_loss']) if post else None
         peak = f"{pk['val_loss']:.4f} ({pk['step']})" if pk else '-'
         extra = ''
-        if 'val_acc' in s:
+        if 'val_acc' in s and 'test_best' in s:
             extra = f" / acc {s['test_best']['test_acc']:.3f}"
-        if 'val_dacc' in s:
+        if 'val_dacc' in s and 'test_best' in s:
             extra = f" / dir {s['test_best']['test_dacc']:.3f}"
         lines.append(f"| {n} | {v['final_step']} | {s['mem_step']} | {s['best_step']} | {v['early_best']:.4f} "
-                     f"({v['early_best_step']}) | {peak} | {late} | {v['final']:.4f} | {s['test_best'][key]:.4f}{extra} | "
-                     f"{s['test_final'][key]:.4f} | {s['secs']:.0f} |")
+                     f"({v['early_best_step']}) | {peak} | {late} | {v['final']:.4f} | "
+                     f"{s['test_best'][key] if 'test_best' in s else float('nan'):.4f}{extra} | "
+                     f"{s['test_final'][key] if 'test_final' in s else float('nan'):.4f} | {s['secs']:.0f} |")
     open(os.path.join(OUT, 'report_auto.md'), 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
     print('\n'.join(lines))
 
@@ -592,6 +620,13 @@ def main(argv=None):
         r.add_argument('--seed', type=int, default=0)
         r.add_argument('--device', default='cuda')
         r.add_argument('--no-graph', dest='graph', action='store_false', help='eager steps (no CUDA graph)')
+        r.add_argument('--out', default=None, help='results directory (default runs/grok)')
+        r.add_argument('--sched', choices=['const', 'cosine'], default='const', help='after warmup: constant or cosine')
+        r.add_argument('--min-lr-ratio', type=float, default=0.0, help='cosine floor as a fraction of lr')
+        r.add_argument('--init-scale', type=float, default=1.0, help='alpha: multiply all >=2-D weights except pos')
+        r.add_argument('--head-zero', action='store_true', help='zero-init the output head')
+        r.add_argument('--res-scale', action='store_true', help='residual out-projections x 1/sqrt(2 layers)')
+        r.add_argument('--emb-std', type=float, default=None, help='input projection / pos ~ N(0, emb_std)')
     m = sub.choices['modadd']
     m.add_argument('--p', type=int, default=97)
     m.add_argument('--frac', type=float, default=0.3)
@@ -601,6 +636,10 @@ def main(argv=None):
     s.add_argument('--ret-h', type=int, default=7, help='ret: horizon h of log(close[t+h]/close[t]) (bars)')
     s.add_argument('--ckpt-every', type=int, default=0,
                    help='save checkpoints/grok/<name>/last.pt every N steps and at the end (+ best.pt); 0 = off')
+    s.add_argument('--no-test', action='store_true', help='never evaluate test (sweeps: decide on val only)')
+    s.add_argument('--test-only', action='store_true',
+                   help='no training: load checkpoints/grok/<name>/last.pt (needs --ckpt-every) and evaluate test '
+                        'once at its best-val and final weights')
     s.add_argument('--resume', default=None,
                    help='continue checkpoints/grok/<name>/last.pt (name, dir or .pt path) up to --steps (same args)')
     s.add_argument('--set', choices=list(SETS), default='s4')
@@ -618,6 +657,9 @@ def main(argv=None):
     c.add_argument('runs', nargs='+')
     c.add_argument('--out', default='compare.json', help='file name under runs/grok/')
     a = ap.parse_args(argv)
+    global OUT
+    if getattr(a, 'out', None):
+        OUT = a.out
     {'modadd': run_modadd, 'stock': run_stock, 'report': report_main, 'compare': compare_main}[a.cmd](a)
 
 
