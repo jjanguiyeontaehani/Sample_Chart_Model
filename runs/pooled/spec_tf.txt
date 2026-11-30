@@ -1,0 +1,11 @@
+# label | run tag (PU = 64-symbol pooled, per-symbol earnings dates; TF = scripts/vol_exp.TF via GPU window gather)
+HAR-X PU earn | uni_earn__harx
+HGB PU earn | uni_earn__hgb
+TF lr1e-4 s0 | uni_earn_tf_lr1e4_s0__tf
+TF lr1e-4 s1 | uni_earn_tf_lr1e4_s1__tf
+TF lr1e-4 s2 | uni_earn_tf_lr1e4_s2__tf
+TF lr1e-4 seed-mean | uni_earn_tf_lr1e4_sens__tf
+TF lr5e-4 s0 | uni_earn_tf_s0__tf
+TF lr5e-4 s1 | uni_earn_tf_s1__tf
+TF lr5e-4 s2 | uni_earn_tf_s2__tf
+TF lr5e-4 seed-mean | uni_earn_tf_sens__tf

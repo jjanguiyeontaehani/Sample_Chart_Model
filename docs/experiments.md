@@ -12,6 +12,7 @@
 | [`runs/signal_bt/report.md`](../runs/signal_bt/report.md) | 신호 backtest 현실화: 종가 vs t+1 시가 체결, 장벽 보유, 블록 중앙값 임계값 (`scripts/signal_bt.py`) |
 | [`runs/daily_vol/report.md`](../runs/daily_vol/report.md) | 일 단위(1/5/20거래일) 변동성 타깃, HAR-daily 기준 (`scripts/daily_vol.py`, `runs/daily_vol/queue.sh`) |
 | [`runs/pooled/report_earn.md`](../runs/pooled/report_earn.md) | 종목별 실적일 vs AAPL/GOOGL 대리값, 64종목 통합 (spec: `spec_earn.txt`, `queue_earn.sh`) |
+| [`runs/pooled/report_tf.md`](../runs/pooled/report_tf.md) | Transformer 변동성 head 64종목 통합(GPU window gather) vs HAR-X/HGB (spec: `spec_tf.txt`, `queue_tf.sh`) |
 
 `runs/risk/`(`report.md`, `records.jsonl`, `sharpe_tests.json`), `runs/risk_v/<변형>/`, `runs/daily_vol/<tag>__<method>/`, `runs/signal_bt/records.jsonl`, `runs/vol/results.jsonl`은 git에 없고 위 명령으로 다시 만든다.
 
@@ -138,6 +139,40 @@ test 5bp, mean±std over 3 fold, fold마다 val Sharpe로 고른 정책(전체 �
 - 오버레이(기본 정책, 64종목 PORT)는 HGB 종목별 Sharpe 1.35±0.45 vs 대리값 1.29±0.41(ΔSharpe +0.06 [+0.01, +0.12], p=0.04), MDD는 7.0%로 같다. 단일 비교라 우연일 수 있고, 4종목 PORT에서는 차이가 없다(+0.03, p=0.56). 배포 기본값(HAR, `DEFAULT_POLICY`)은 그대로 둔다.
 - **미리 알 수 있는 날짜만 쓴다는 가정**: yfinance는 실제 발표일을 주며 발표 예정일이 언제 공지됐는지는 없다. 대형주는 보통 2-4주 전에 일정을 공지하므로 `earn_to_next`를 15거래일에서 자른다. 15거래일보다 늦게 공지된 경우(또는 일정이 바뀐 경우)는 약간의 미래 정보가 섞일 수 있다(추정, 검증하지 않음).
 
-## 8. 한계 (요약)
+## 8. Transformer 변동성 head, 64종목 통합 (GPU window gather)
 
-비용은 회전당 5/10bp 고정, 슬리피지·세금 없음(현금 수익·차입 비용은 옵션, 기본 0), test 약 4.4년·3구간이라 ΔSharpe 0.2 정도는 검출하기 어렵다. 정책 선택 기준은 val Sharpe가 기본이고 Calmar/MDD 기준은 test에서 나아지지 않았다. HGB 하이퍼파라미터는 고정. Transformer 변동성 head의 64종목 재학습(선택 과제)은 `scripts/vol_exp.py`가 window를 메모리에 모두 만들어 64종목×19k봉에서는 메모리가 모자라 하지 않았다. 투자 조언이 아니다.
+`model/window_gather.py`의 `WindowGather`는 모든 종목의 스케일된 특징을 GPU 텐서 하나(N×F)에 이어 붙이고, 표본은 window 시작 행(전역 인덱스)으로만 둔다. 배치는 `base[start[:, None] + arange(W)]`로 GPU에서 모은다. window는 종목 경계를 넘지 않고, 결정 시점은 split 구간 안에 있고, 타깃은 split 끝에서 horizon만큼 purge한다. 입력 window는 앞 split의 과거 봉을 볼 수 있다(인과적, 기존 `vol_exp.py`와 같음; `strict=True`면 split 시작 이전도 금지). `vol_exp.py --loader gather`, `pooled_exp.py run --methods tf`에서 쓴다(기본 `--loader index`는 기존과 비트 단위로 같다).
+
+정정: 기존 `vol_exp.py`도 window를 미리 만들지 않았다(종목×봉 텐서를 GPU에 두고 배치마다 (종목, t) 인덱스를 CPU에서 보내 gather). 64종목을 못 돌린 실제 이유는 메모리가 아니라 스크립트가 4종목·자체 특징에 묶여 있었기 때문이다. 모든 window를 미리 만들면 64종목 fold 2에서 약 41 GiB가 필요하다(추정: 약 120만 표본×64×144×4B).
+
+벤치마크(4종목 exog, fold 2, seed 0, 5 epoch, bs 512, RTX 4070 laptop, `torch.cuda.synchronize`로 측정, epoch 2-5 평균):
+
+| loader | train 초/epoch | 표본/초 | GPU peak | 입력 데이터(GPU) | CPU peak | val loss(5 epoch) |
+|---|---|---|---|---|---|---|
+| index(기존 기본) | 1.62 | 약 32.3k | 639 MB | 25 MB | 1.6 GB | 기준 |
+| gather fp32 | 1.57 (-3%) | 약 33.3k | 640 MB | 25 MB | 1.6 GB | 기준과 비트 단위로 같음 |
+| 미리 만든 window | 1.57 | 약 33.2k | 2411 MB | 1537 MB | 1.6 GB | 기준과 비트 단위로 같음 |
+| gather bf16 | 1.56 | 약 33.4k | 628 MB | 12 MB | 1.6 GB | 차이 ≤3e-4 |
+| gather, GPU randperm | 1.56 | 약 33.4k | 640 MB | 25 MB | 1.6 GB | 순서가 달라 다름(seed 고정 시 재현) |
+| index / gather, bs 2048 | 1.80 / 1.78 | 약 29k | 1124 MB | 25 MB | 1.6 GB | 서로 같음 |
+
+GPU 연산이 병목이라 loader 차이는 3% 이내다. 64종목에서는 gather base 672 MB(fp32), GPU peak 1.38 GB, CPU peak 4.9 GB(대부분 특징 캐시), 약 33k 표본/초(fold 2: 84만 표본, 25초/epoch)로 4종목과 처리량이 같다.
+
+64종목 통합(`--earnings own`, 3 fold × seed 0/1/2, W64 dim64 2층 drop0.1, bs 512, patience 4), test mean±std(단일 seed 행은 9회, 나머지는 3 fold), Δ는 paired bootstrap(전체: `runs/pooled/report_tf.md`):
+
+| 모델 | h7 MSE | h7 QLIKE | h30 MSE | h30 QLIKE |
+|---|---|---|---|---|
+| HAR-X | 0.2666±0.0245 | 0.6379±0.0732 | 0.1351±0.0242 | 0.3295±0.0704 |
+| HGB | **0.2404±0.0163** | **0.5311±0.0476** | **0.1127±0.0125** | **0.2680±0.0390** |
+| TF lr1e-4, 단일 seed(9회: 3 fold×3 seed) | 0.2661±0.0292 | 0.6231±0.0940 | 0.1394±0.0320 | 0.3467±0.0996 |
+| TF lr1e-4, 3 seed 평균 예측 | 0.2613±0.0276 | 0.6127±0.0903 | 0.1334±0.0286 | 0.3332±0.0897 |
+| TF lr5e-4, 단일 seed(9회) | 0.2838±0.0306 | 0.6815±0.1290 | 0.1578±0.0328 | 0.4118±0.1240 |
+| TF lr5e-4, 3 seed 평균 예측 | 0.2713±0.0307 | 0.6518±0.1196 | 0.1456±0.0309 | 0.3827±0.1105 |
+
+- TF(lr1e-4, 3 seed 평균 예측)는 HAR-X보다 h7에서 조금 낫고(ΔMSE -1.8% p=0.04, ΔQLIKE -3.4% p=0.03) h30에서는 같다(-0.9% / +1.8%, 유의하지 않음). HGB보다는 확실히 나쁘다(h7 +9.3% / +16.5%, h30 +20.6% / +27.3%, p<0.001).
+- lr 1e-4는 4종목 val로 고른 설정(`scripts/run_vol_final.sh`)이다. 18번 학습 모두 val 최저가 첫 epoch(best_ep 0)이라 그 뒤로는 과적합이다. seed 간 편차가 크다(h30 QLIKE seed별 0.310-0.368). 일반화 개선(정규화, 앙상블 등)은 후속 과제다.
+- 오버레이(기본 정책, 64종목 PORT) Sharpe는 HGB와 차이가 없다(ΔSharpe -0.05~+0.01, 모두 p>0.5).
+
+## 9. 한계 (요약)
+
+비용은 회전당 5/10bp 고정, 슬리피지·세금 없음(현금 수익·차입 비용은 옵션, 기본 0), test 약 4.4년·3구간이라 ΔSharpe 0.2 정도는 검출하기 어렵다. 정책 선택 기준은 val Sharpe가 기본이고 Calmar/MDD 기준은 test에서 나아지지 않았다. HGB 하이퍼파라미터는 고정. Transformer 변동성 head는 64종목에서도 HGB보다 나쁘고 첫 epoch 뒤 과적합한다(8절). 투자 조언이 아니다.
