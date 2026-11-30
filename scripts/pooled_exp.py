@@ -79,6 +79,109 @@ def fold_bounds(frames, n_folds=3):
                                                             use_exog=False)]
 
 
+# ========================================================================================== transformer
+def _vol_exp():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('vol_exp', os.path.join(ROOT, 'scripts', 'vol_exp.py'))
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    return m
+
+
+def tf_stats(P, close, last, tr):
+    """Train-only statistics of a forecast, same definition as ``VolForecaster.fit`` (target_unit='bar')."""
+    out = {}
+    for j, h in enumerate(risk.HORIZONS):
+        t = np.arange(risk.WARM, max(tr - h, risk.WARM)); _, rv2 = risk.future_logvol(close, h)
+        p = P[t, j]; dm = (last[t] > 0) & np.isfinite(p); cm = np.isfinite(rv2[t]) & np.isfinite(p)
+        out[str(h)] = {'median': float(np.median(p[dm])), 'q33': float(np.quantile(p[dm], 1 / 3)),
+                       'q67': float(np.quantile(p[dm], 2 / 3)),
+                       'var_scale': float(np.mean(rv2[t][cm] / np.exp(2 * p[cm])))}
+    return out
+
+
+TF_HP = ('tf_window', 'tf_dim', 'tf_layers', 'tf_drop', 'tf_lr', 'tf_bs', 'tf_epochs', 'tf_patience', 'gather_dtype',
+         'tf_shuffle')
+
+
+def run_tf(a, fr, syms, feats, bounds):
+    """Transformer vol head (``scripts/vol_exp.TF``) pooled over ``syms`` with the GPU window gather
+    (``model/window_gather.py``): one fp32/bf16 device tensor of all symbols' scaled features, windows gathered per
+    minibatch. Same folds / purging as the other methods (train t in [WARM, tr - h), early stopping on
+    [tr, va - h), forecasts for every bar of [WARM, L)). Feature scaling = train-row mean/std of all symbols
+    (symbol dummies unscaled), clip +-8, NaN -> 0; targets standardised with the train mean/std per horizon.
+    One run tag per seed (``<tag>_s<k>__tf``) plus the seed mean (``<tag>_sens__tf``)."""
+    import torch
+    from window_gather import WindowGather, peak_rss_mb
+    V = _vol_exp(); W = a.tf_window; Hs = risk.HORIZONS
+    cols = list(feats[syms[0]].columns); symc = np.array([c.startswith('sym_') for c in cols])
+    raw = [feats[s].values.astype(np.float32) for s in syms]
+    Ys = [np.stack([risk.future_logvol(fr[s]['close'].values, h)[0] for h in Hs], 1) for s in syms]
+    for f, (tr, va, L) in enumerate(bounds):
+        if a.only_folds and f not in a.only_folds:
+            continue
+        tags = [f'{a.tag}_s{k}__tf' for k in a.tf_seeds] + ([f'{a.tag}_sens__tf'] if len(a.tf_seeds) > 1 else [])
+        if all(os.path.exists(os.path.join(OUT, 'runs', t, f'f{f}.json')) for t in tags) and not a.force:
+            continue
+        t0 = time.time()
+        Xt = np.concatenate([x[risk.WARM:tr] for x in raw])
+        mu = np.nanmean(Xt, 0); sd = np.nanstd(Xt, 0) + 1e-6; mu[symc] = 0; sd[symc] = 1; del Xt
+        G = WindowGather([np.nan_to_num(np.clip((x - mu) / sd, -8, 8)) for x in raw], W, 'cuda', a.gather_dtype)
+
+        def split(lo, end):   # per-sample targets, each horizon purged at the split end
+            st = G.starts([(i, lo, end - min(Hs)) for i in range(len(syms))]); sym, t = G.locate(st)
+            y = np.concatenate([Ys[i][t[sym == i]] for i in range(len(syms))])
+            for j, h in enumerate(Hs):
+                y[t >= end - h, j] = np.nan
+            return st, y
+        st_tr, y_tr = split(risk.WARM, tr); st_va, y_va = split(tr, va)
+        ym, ys = np.nanmean(y_tr, 0), np.nanstd(y_tr, 0)
+        st_all = G.starts([(i, risk.WARM, L) for i in range(len(syms))]); sym_all, t_all = G.locate(st_all)
+        prep_s = time.time() - t0
+        print(f'[tf] fold {f}: {len(st_tr)} train / {len(st_va)} val samples, base {G.nbytes() / 2 ** 20:.0f} MB '
+              f'({a.gather_dtype}), prep {prep_s:.0f}s, cpu peak {peak_rss_mb():.0f} MB', flush=True)
+        fulls = []
+        for k, tag in zip(a.tf_seeds, tags):
+            if os.path.exists(os.path.join(OUT, 'runs', tag, f'f{f}.npz')) and not a.force:   # resume
+                full = dict(np.load(os.path.join(OUT, 'runs', tag, f'f{f}.npz')))
+                fulls.append({s: np.r_[np.full((tr, len(Hs)), np.nan), full[s],
+                                       np.full((len(fr[s]) - L, len(Hs)), np.nan)] for s in syms})
+                continue
+            t1 = time.time(); torch.cuda.reset_peak_memory_stats()
+            m = V.TF(len(cols), len(Hs), 'vol', W=W, d=a.tf_dim, layers=a.tf_layers, drop=a.tf_drop, seed=k)
+            m.shuffle_mode = a.tf_shuffle
+            m.fit(G, st_tr, (y_tr - ym) / ys, st_va, (y_va - ym) / ys, epochs=a.tf_epochs, patience=a.tf_patience,
+                  lr=a.tf_lr, bs=a.tf_bs)
+            o = m.predict(G, st_all) * ys + ym
+            full = {s: np.full((len(fr[s]), len(Hs)), np.nan) for s in syms}
+            for i, s in enumerate(syms):
+                q = sym_all == i; full[s][t_all[q]] = o[q]
+            fulls.append(full)
+            info = {'best_ep': m.best_ep, 'val_hist': m.hist, 'train_loss': m.train_loss, 'epoch_secs': m.epoch_secs,
+                    'train_secs': m.train_secs, 'n_train': int(len(st_tr)),
+                    'samples_per_s': float(len(st_tr) * len(m.train_secs) / sum(m.train_secs)),
+                    'gpu_peak_mb': torch.cuda.max_memory_allocated() / 2 ** 20, 'cpu_peak_mb': peak_rss_mb(),
+                    'base_mb': G.nbytes() / 2 ** 20, 'prep_secs': prep_s}
+            _save_tf(a, tag, f, (tr, va, L), full, fr, feats, syms, info, time.time() - t1)
+            print(f'[{tag}] fold {f}: best_ep {m.best_ep} epochs {len(m.hist)} {np.mean(m.train_secs):.1f}s/epoch '
+                  f'{info["samples_per_s"]:.0f} samples/s gpu peak {info["gpu_peak_mb"]:.0f} MB '
+                  f'{time.time() - t1:.0f}s', flush=True)
+            del m; torch.cuda.empty_cache()
+        if len(fulls) > 1:
+            ens = {s: np.mean([x[s] for x in fulls], 0) for s in syms}
+            _save_tf(a, tags[-1], f, (tr, va, L), ens, fr, feats, syms, {'seeds': list(a.tf_seeds)}, time.time() - t0)
+        del G; torch.cuda.empty_cache()
+
+
+def _save_tf(a, tag, f, b, full, fr, feats, syms, info, secs):
+    tr, va, L = b; d = os.path.join(OUT, 'runs', tag); os.makedirs(d, exist_ok=True)
+    np.savez_compressed(os.path.join(d, f'f{f}.npz'), **{s: full[s][tr:L].astype(np.float32) for s in syms})
+    stats = {s: tf_stats(full[s], fr[s]['close'].values, feats[s]['last'].values, tr) for s in syms}
+    json.dump({'tag': a.tag, 'method': 'tf', 'set': a.set, 'train': 'pooled', 'fold': f, 'bounds': [tr, va, L],
+               'target_norm': 'global', 'feat_norm': 'global', 'commonality': a.commonality, 'earnings': a.earnings,
+               'tf_params': {k: getattr(a, k) for k in TF_HP}, 'stats': stats, 'info': {'tf': info}, 'secs': secs},
+              open(os.path.join(d, f'f{f}.json'), 'w'), default=float)
+
+
 # ================================================================================================= run
 def run_main(a):
     frames, _, _ = universe_frames(only_orig=(a.set == 'orig' and not a.commonality))
@@ -87,7 +190,11 @@ def run_main(a):
     feats = features(frames, syms, a.commonality, a.earnings)
     bounds = fold_bounds(frames, a.folds)
     hp = json.loads(a.harnet_params) if a.harnet_params else {}
-    for meth in a.methods:
+    if 'tf' in a.methods:
+        if a.train != 'pooled' or a.target_norm != 'none' or a.feat_norm != 'global':
+            raise SystemExit('tf: only --train pooled with the default (global) normalisation')
+        run_tf(a, fr, syms, feats, bounds)
+    for meth in [m for m in a.methods if m != 'tf']:
         tag = f'{a.tag}__{meth}'
         d = os.path.join(OUT, 'runs', tag); os.makedirs(d, exist_ok=True)
         for f, (tr, va, L) in enumerate(bounds):
@@ -334,6 +441,18 @@ def main():
     r.add_argument('--only-folds', nargs='*', type=int, default=None)
     r.add_argument('--force', action='store_true')
     r.add_argument('--tag', required=True)
+    t = r.add_argument_group('tf (method "tf": Transformer vol head, GPU window gather)')
+    t.add_argument('--tf-seeds', nargs='+', type=int, default=[0, 1, 2])
+    t.add_argument('--tf-window', type=int, default=64)
+    t.add_argument('--tf-dim', type=int, default=64)
+    t.add_argument('--tf-layers', type=int, default=2)
+    t.add_argument('--tf-drop', type=float, default=0.1)
+    t.add_argument('--tf-lr', type=float, default=5e-4)
+    t.add_argument('--tf-bs', type=int, default=512)
+    t.add_argument('--tf-epochs', type=int, default=30)
+    t.add_argument('--tf-patience', type=int, default=4)
+    t.add_argument('--tf-shuffle', choices=['numpy', 'device'], default='numpy')
+    t.add_argument('--gather-dtype', choices=['fp32', 'bf16'], default='fp32')
     p = sub.add_parser('report')
     p.add_argument('--spec', required=True, help='lines "label | run_tag__method"')
     p.add_argument('--ref', nargs='*', default=['harx'], help='overlay Sharpe-test references')

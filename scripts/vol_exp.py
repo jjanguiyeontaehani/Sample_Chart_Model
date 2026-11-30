@@ -21,6 +21,7 @@ import pandas as pd
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, 'model'))
 from data.exog import build_exog  # noqa: E402
 
 SYMS = ['AAPL', 'GOOGL', 'QQQ', 'TQQQ']
@@ -97,7 +98,7 @@ class TF:
     def __init__(self, nin, nout, task, W=64, d=64, layers=2, heads=4, drop=0.1, seed=0, dev='cuda'):
         import torch, torch.nn as nn
         torch.manual_seed(seed); np.random.seed(seed)
-        self.torch, self.dev, self.W, self.task = torch, dev, W, task
+        self.torch, self.dev, self.W, self.task, self.seed = torch, dev, W, task, seed
 
         class Net(nn.Module):
             def __init__(s):
@@ -114,6 +115,8 @@ class TF:
 
     def _batches(self, X, idx, bs, shuffle):
         torch = self.torch
+        if not isinstance(X, torch.Tensor):   # WindowGather / Materialized: idx = device window starts
+            yield from self._device_batches(X, idx, bs, shuffle); return
         o = np.random.permutation(len(idx)) if shuffle else np.arange(len(idx))
         ar = torch.arange(-self.W + 1, 1, device=self.dev)
         for i in range(0, len(o), bs):
@@ -121,12 +124,32 @@ class TF:
             s = torch.as_tensor(sel[:, 0], device=self.dev); t = torch.as_tensor(sel[:, 1], device=self.dev)
             yield o[i:i + bs], X[s[:, None], t[:, None] + ar[None]]
 
+    def _device_batches(self, X, idx, bs, shuffle):
+        """Device-index batches (``--loader gather|materialize``). Order: the same numpy permutation as the index
+        path uploaded once per epoch (``shuffle_mode='numpy'``, bit-identical batches) or ``torch.randperm`` on the
+        device from a seeded generator (``'device'``)."""
+        torch = self.torch; n = int(idx.shape[0])
+        order = None
+        if shuffle:
+            if getattr(self, 'shuffle_mode', 'numpy') == 'device':
+                if getattr(self, '_gen', None) is None:
+                    self._gen = torch.Generator(device=self.dev); self._gen.manual_seed(self.seed)
+                order = torch.randperm(n, generator=self._gen, device=self.dev)
+            else:
+                order = torch.as_tensor(np.random.permutation(n), device=self.dev)
+        for pos, xb, _ in X.batches(idx, bs, order):
+            yield pos, xb
+
     def fit(self, X, idx_tr, y_tr, idx_va, y_va, epochs=30, patience=4, lr=5e-4, bs=512):
         torch = self.torch; F = torch.nn.functional
         opt = torch.optim.AdamW(self.net.parameters(), lr=lr, weight_decay=0.05)
         ytr = torch.as_tensor(y_tr, dtype=torch.float32, device=self.dev)
         best, bad, state, hist = np.inf, 0, None, []
+        self.train_secs, self.epoch_secs, self.train_loss = [], [], []
+        cuda = str(self.dev).startswith('cuda')
         for ep in range(epochs):
+            if cuda: torch.cuda.synchronize()
+            t0 = time.perf_counter(); lsum = torch.zeros((), device=self.dev); nb = 0
             self.net.train()
             for o, xb in self._batches(X, idx_tr, bs, True):
                 out = self.net(xb); yb = ytr[torch.as_tensor(o, device=self.dev)]
@@ -134,13 +157,16 @@ class TF:
                 loss = (F.mse_loss(out[m], yb[m]) if self.task == 'vol'
                         else F.binary_cross_entropy_with_logits(out[m], yb[m]))
                 opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0); opt.step()
+                lsum += loss.detach(); nb += 1
+            if cuda: torch.cuda.synchronize()
+            self.train_secs.append(time.perf_counter() - t0); self.train_loss.append(float(lsum) / max(nb, 1))
             pv = self.predict(X, idx_va, raw=True); yv = y_va
             m = ~np.isnan(yv)
             if self.task == 'vol':
                 vl = np.mean((pv[m] - yv[m]) ** 2)
             else:
                 p = 1 / (1 + np.exp(-pv[m])); vl = -np.mean(yv[m] * np.log(p + 1e-7) + (1 - yv[m]) * np.log(1 - p + 1e-7))
-            hist.append(vl)
+            hist.append(vl); self.epoch_secs.append(time.perf_counter() - t0)
             if vl < best - 1e-5:
                 best, bad, state = vl, 0, {k: v.detach().clone() for k, v in self.net.state_dict().items()}; self.best_ep = ep
             else:
@@ -154,7 +180,7 @@ class TF:
         torch = self.torch; self.net.eval(); out = np.zeros((len(idx), self.net.head.out_features), np.float32)
         with torch.no_grad():
             for o, xb in self._batches(X, idx, 4096, False):
-                out[o] = self.net(xb).float().cpu().numpy()
+                out[o.cpu().numpy() if isinstance(o, torch.Tensor) else o] = self.net(xb).float().cpu().numpy()
         return out
 
 
@@ -269,6 +295,15 @@ def main():
     ap.add_argument('--drop', type=float, default=0.1)
     ap.add_argument('--layers', type=int, default=2)
     ap.add_argument('--tag', default='')
+    ap.add_argument('--loader', choices=['index', 'gather', 'materialize'], default='index',
+                    help='tf windows: index = (sym, t) host index -> device gather per batch (default); gather = '
+                         'model/window_gather.WindowGather (device starts, flat base); materialize = every window '
+                         'copied once to the device (benchmark only)')
+    ap.add_argument('--gather-dtype', choices=['fp32', 'bf16'], default='fp32')
+    ap.add_argument('--shuffle', choices=['numpy', 'device'], default='numpy',
+                    help='gather/materialize epoch order: numpy permutation (= index path) or device randperm')
+    ap.add_argument('--bs', type=int, default=512)
+    ap.add_argument('--patience', type=int, default=4)
     ap.add_argument('--out', default=os.path.join(ROOT, 'runs', 'vol'))
     a = ap.parse_args()
     offs = a.offsets; H = max(offs)
@@ -390,20 +425,53 @@ def main():
             for i, s in enumerate(SYMS):
                 Z = (per[s]['F'].values.astype(np.float32) - mu) / sd
                 Xg[i] = np.nan_to_num(np.clip(Z, -8, 8))
-            X = torch.as_tensor(np.stack([Xg[i][:n] for i in range(len(SYMS))]), device='cuda')
+            from window_gather import WindowGather, MaterializedWindows, peak_rss_mb
+            Wn = a.window
+            if a.loader == 'index':
+                X = torch.as_tensor(np.stack([Xg[i][:n] for i in range(len(SYMS))]), device='cuda')
+                src = lambda idx: idx
+            else:
+                G = WindowGather([Xg[i][:n] for i in range(len(SYMS))], Wn, 'cuda', a.gather_dtype)
+                to_start = lambda idx: torch.as_tensor(G.offsets[idx[:, 0]] + idx[:, 1] - Wn + 1, device='cuda')
+                if a.loader == 'gather':
+                    X = G; src = to_start
+                else:   # one materialized window tensor per index set (train / val / test concatenated)
+                    cache = {}
+
+                    def src(idx):
+                        st = to_start(idx)
+                        w = torch.cat([G.windows(st[i:i + 8192]) for i in range(0, len(st), 8192)])
+                        cache.setdefault('w', []).append(w)
+                        return w, len(st)
             ytr = S['train'][ykey]; ym = np.nanmean(ytr, 0) if a.task == 'vol' else np.zeros(len(offs)); ys = np.nanstd(ytr, 0) if a.task == 'vol' else np.ones(len(offs))
             idx_tr = S['train']['idx'].copy(); idx_tr = idx_tr[idx_tr[:, 1] >= a.window]
             ytr_n = (S['train'][ykey][S['train']['idx'][:, 1] >= a.window] - ym) / ys
             yva_n = (S['val'][ykey] - ym) / ys
+            I = {'tr': idx_tr, 'val': S['val']['idx'], 'test': S['test']['idx']}
+            if a.loader == 'materialize':
+                parts = {k: src(v) for k, v in I.items()}; off = 0; I = {}
+                for k, (w, nk) in parts.items():
+                    I[k] = torch.arange(off, off + nk, device='cuda'); off += nk
+                X = MaterializedWindows(torch.cat([w for w, _ in parts.values()])); del parts, cache
+            else:
+                I = {k: src(v) for k, v in I.items()}
+            mem_b = X.numel() * X.element_size() if isinstance(X, torch.Tensor) else X.nbytes()
             for seed in a.seeds:
-                t0 = time.time()
-                m = TF(len(cols), len(offs), a.task, W=a.window, d=a.dim, layers=a.layers, drop=a.drop, seed=seed).fit(
-                    X, idx_tr, ytr_n, S['val']['idx'], yva_n, epochs=a.epochs, lr=a.lr)
+                t0 = time.time(); torch.cuda.reset_peak_memory_stats()
+                m = TF(len(cols), len(offs), a.task, W=a.window, d=a.dim, layers=a.layers, drop=a.drop, seed=seed)
+                m.shuffle_mode = a.shuffle
+                m.fit(X, I['tr'], ytr_n, I['val'], yva_n, epochs=a.epochs, lr=a.lr, bs=a.bs, patience=a.patience)
                 P = {}
                 for sp in ('val', 'test'):
-                    o = m.predict(X, S[sp]['idx'])
+                    o = m.predict(X, I[sp])
                     P[sp] = o * ys + ym if a.task == 'vol' else 1 / (1 + np.exp(-o))
-                record(f'tf_s{seed}', P, {'best_ep': m.best_ep, 'val_hist': m.hist, 'secs': time.time() - t0})
+                ntr = len(idx_tr)
+                record(f'tf_s{seed}', P, {'best_ep': m.best_ep, 'val_hist': m.hist, 'secs': time.time() - t0,
+                                          'loader': a.loader, 'train_loss': m.train_loss, 'train_secs': m.train_secs,
+                                          'epoch_secs': m.epoch_secs,
+                                          'samples_per_s': float(ntr * len(m.train_secs) / sum(m.train_secs)),
+                                          'gpu_peak_mb': torch.cuda.max_memory_allocated() / 2 ** 20,
+                                          'data_mb': mem_b / 2 ** 20, 'cpu_peak_mb': peak_rss_mb()})
 
 
 if __name__ == '__main__':
