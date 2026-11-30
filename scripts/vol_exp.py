@@ -104,7 +104,12 @@ class TF:
     ema (EMA-of-weights decay; val, early stopping and predictions use the EMA weights), noise (train-only Gaussian
     input noise, sigma in train-std units, symbol dummies excluded), crop (min context fraction: each train batch
     sees the last L~U[crop*W, W] bars, eval at W), symdrop (train-only probability of zeroing a sample's symbol
-    dummies), eval_every (val evaluations per epoch; patience counts evaluations)."""
+    dummies), eval_every (val evaluations per epoch; patience counts evaluations; with grad_accum, evaluations sit on
+    optimizer-step boundaries, at most one per step), grad_accum (1 = step every batch; integer K = accumulate K
+    batches then step; 'epoch' = accumulate the whole epoch and step once. Each batch loss is weighted by its share
+    of the group's samples, so the accumulated gradient equals the group's full-batch mean gradient; grad clipping,
+    EMA and the LR schedule act per optimizer step), sched ('const' | 'cosine': per-step linear warmup over
+    ``warmup`` x planned steps, then cosine to ``min_lr_ratio`` x lr at epochs x steps_per_epoch)."""
 
     def __init__(self, nin, nout, task, W=64, d=64, layers=2, heads=4, drop=0.1, seed=0, dev='cuda',
                  share=False, loops=1):
@@ -185,7 +190,8 @@ class TF:
         return [muon, torch.optim.AdamW(rest, lr=lr, weight_decay=wd)]
 
     def fit(self, X, idx_tr, y_tr, idx_va, y_va, epochs=30, patience=4, lr=5e-4, bs=512, wd=0.05, opt='adamw',
-            muon_lr=None, ema=0.0, noise=0.0, crop=1.0, symdrop=0.0, sym_cols=None, eval_every=1):
+            muon_lr=None, ema=0.0, noise=0.0, crop=1.0, symdrop=0.0, sym_cols=None, eval_every=1,
+            grad_accum=1, sched='const', warmup=0.0, min_lr_ratio=0.0):
         torch = self.torch; F = torch.nn.functional
         opts = self._optimizers(opt, lr, wd, lr if muon_lr is None else muon_lr)
         ytr = torch.as_tensor(y_tr, dtype=torch.float32, device=self.dev)
@@ -202,8 +208,32 @@ class TF:
             if sym_cols is not None and len(sym_cols):
                 sc[torch.as_tensor(np.asarray(sym_cols), device=self.dev)] = True
             Lmin = min(self.W, max(2, int(round(crop * self.W))))
-        nb_ep = -(-len(idx_tr) // bs); k = max(1, min(int(eval_every), nb_ep))
-        at = {int(round(nb_ep * j / k)) for j in range(1, k + 1)}   # batch counts after which val is evaluated
+        nb_ep = -(-len(idx_tr) // bs)
+        K = nb_ep if grad_accum == 'epoch' else max(1, min(int(grad_accum), nb_ep))   # batches per optimizer step
+        S = -(-nb_ep // K); k = max(1, min(int(eval_every), S))                       # optimizer steps per epoch
+        step_end = lambda s_: min(s_ * K, nb_ep)                                        # batch count closing step s_
+        at = {step_end(int(round(S * j / k))) for j in range(1, k + 1)}   # batch counts after which val is evaluated
+        n_tr = len(idx_tr)
+        bsz = lambda b: min(bs, n_tr - b * bs)                                          # size of batch b (0-based)
+        # sample-weighted share of each batch in its step: loss_b * n_b / n_group  ->  grad = full-group mean grad
+        wb = np.empty(nb_ep)
+        for g0 in range(0, nb_ep, K):
+            gs = range(g0, min(g0 + K, nb_ep)); ng = sum(bsz(b) for b in gs)
+            for b in gs:
+                wb[b] = bsz(b) / ng
+        self.grad_accum, self.steps_per_epoch = grad_accum, S
+        scheds = []
+        if sched != 'const':
+            import math
+            total = max(1, int(epochs) * S); wu = int(round(float(warmup) * total))
+
+            def mult(st):   # linear warmup then cosine to min_lr_ratio, per optimizer step
+                if wu > 0 and st < wu:
+                    return (st + 1) / wu
+                pr = min(max((st - wu) / max(1, total - wu), 0.0), 1.0)
+                return min_lr_ratio + (1 - min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * pr)) if sched == 'cosine' else 1.0
+            scheds = [torch.optim.lr_scheduler.LambdaLR(op, mult) for op in opts]
+        self.lr_hist = []; nstep = 0; self.best_step = 0
         self.evals_per_epoch = len(at); stop = False
         for ep in range(epochs):
             if cuda: torch.cuda.synchronize()
@@ -224,19 +254,28 @@ class TF:
                 m = ~torch.isnan(yb)
                 loss = (F.mse_loss(out[m], yb[m]) if self.task == 'vol'
                         else F.binary_cross_entropy_with_logits(out[m], yb[m]))
-                for op in opts:
-                    op.zero_grad()
-                loss.backward(); torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+                if nb % K == 0:
+                    for op in opts:
+                        op.zero_grad()
+                (loss if K == 1 else loss * float(wb[nb])).backward()
+                lsum += loss.detach(); nb += 1
+                if nb % K and nb != nb_ep:
+                    continue   # accumulate: no step yet
+                torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
                 for op in opts:
                     op.step()
+                for sc_ in scheds:
+                    sc_.step()
+                nstep += 1
+                if scheds:
+                    self.lr_hist.append(opts[-1].param_groups[0]['lr'])
                 if ema:
                     self.pnet.update_parameters(self.net)
-                lsum += loss.detach(); nb += 1
                 if nb in at:
                     if cuda: torch.cuda.synchronize()
                     t1 = time.perf_counter(); vl = self._val_loss(X, idx_va, y_va); hist.append(vl)
                     if vl < best - 1e-5:
-                        best, bad = vl, 0; self.best_ep = ep; self.best_eval = len(hist)
+                        best, bad = vl, 0; self.best_ep = ep; self.best_eval = len(hist); self.best_step = nstep
                         state = {k_: v.detach().clone() for k_, v in self.pnet.state_dict().items()}
                     else:
                         bad += 1
@@ -248,7 +287,7 @@ class TF:
             self.train_secs.append(el - tval); self.train_loss.append(float(lsum) / max(nb, 1)); self.epoch_secs.append(el)
             if stop:
                 break
-        self.pnet.load_state_dict(state); self.hist = hist
+        self.pnet.load_state_dict(state); self.hist = hist; self.n_steps = nstep
         self.best_epoch_frac = self.best_eval / self.evals_per_epoch   # epochs of training at the selected weights
         return self
 
@@ -388,6 +427,9 @@ def main():
                     help='gather/materialize epoch order: numpy permutation (= index path) or device randperm')
     ap.add_argument('--bs', type=int, default=512)
     ap.add_argument('--patience', type=int, default=4)
+    ap.add_argument('--grad-accum', default='1', help='batches per optimizer step: 1 | K | "epoch"')
+    ap.add_argument('--sched', choices=['const', 'cosine'], default='const', help='per-step LR schedule')
+    ap.add_argument('--warmup', type=float, default=0.0, help='warmup fraction of planned optimizer steps')
     ap.add_argument('--out', default=os.path.join(ROOT, 'runs', 'vol'))
     a = ap.parse_args()
     offs = a.offsets; H = max(offs)
@@ -544,7 +586,9 @@ def main():
                 t0 = time.time(); torch.cuda.reset_peak_memory_stats()
                 m = TF(len(cols), len(offs), a.task, W=a.window, d=a.dim, layers=a.layers, drop=a.drop, seed=seed)
                 m.shuffle_mode = a.shuffle
-                m.fit(X, I['tr'], ytr_n, I['val'], yva_n, epochs=a.epochs, lr=a.lr, bs=a.bs, patience=a.patience)
+                m.fit(X, I['tr'], ytr_n, I['val'], yva_n, epochs=a.epochs, lr=a.lr, bs=a.bs, patience=a.patience,
+                      grad_accum=a.grad_accum if a.grad_accum == 'epoch' else int(a.grad_accum), sched=a.sched,
+                      warmup=a.warmup)
                 P = {}
                 for sp in ('val', 'test'):
                     o = m.predict(X, I[sp])

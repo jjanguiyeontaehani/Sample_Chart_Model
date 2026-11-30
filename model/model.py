@@ -62,6 +62,9 @@ class ModelConfig:
     lr_schedule: str = "cosine"  # "cosine" (linear warmup + cosine) | "plateau" | "constant"
     warmup_ratio: float = 0.05  # fraction of the planned optimizer steps used for linear warmup
     grad_clip_norm: float = 1.0  # 0 disables
+    # Batches per optimizer step: 1 = per batch (default); K = accumulate K batches (mean grad);
+    # "epoch" = one accumulated full-epoch step per epoch. The LR schedule counts optimizer steps.
+    grad_accum: object = 1
     # Early stopping on the validation training objective (weighted multitask loss).
     early_stopping_patience: int = 15  # epochs without improvement; 0 disables
     early_stopping_min_delta: float = 0.0

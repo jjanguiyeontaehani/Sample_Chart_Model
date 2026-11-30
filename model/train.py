@@ -408,8 +408,24 @@ def lr_multiplier(step, total_steps, warmup_steps, min_ratio):
     return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
+def resolve_grad_accum(value, n_batches):
+    """Batches per optimizer step: ``1`` (default, per-batch updates), an int ``K``, or ``"epoch"``
+    (accumulate the whole epoch, one update per epoch). Clamped to ``[1, n_batches]``."""
+    if isinstance(value, str):
+        if value.strip().lower() == "epoch":
+            return max(1, int(n_batches))
+        value = int(value)
+    return max(1, min(int(value), max(1, int(n_batches))))
+
+
+def optimizer_steps_per_epoch(n_batches, accum):
+    """Optimizer steps per epoch for ``n_batches`` batches and ``accum`` batches per step (last group may be short)."""
+    return max(1, -(-int(n_batches) // int(accum)))
+
+
 def build_scheduler(optimizer, config, steps_per_epoch):
-    """Returns ``(scheduler, kind)``; kind "step" = call every optimizer step, "epoch" =
+    """``steps_per_epoch`` = optimizer steps (not batches) per epoch, so warmup/cosine count updates.
+    Returns ``(scheduler, kind)``; kind "step" = call every optimizer step, "epoch" =
     ``step(val_objective)`` once per epoch, None = constant LR."""
     mode = getattr(config, "lr_schedule", "cosine")
     if mode == "constant":
@@ -512,7 +528,8 @@ def evaluate_objective(model, dataloader, freqs_cis, config, signal_loss_fn):
 
 def train_model(model, train_dataloader, validation_dataloader, test_dataloader, config, writer=None,
                 preprocessor=None, run_meta=None):
-    """Train with per-batch optimizer steps, keep the best val-objective weights, stop early.
+    """Train (optimizer step every ``config.grad_accum`` batches: 1 = per batch, K, or "epoch" = one
+    accumulated full-epoch step), keep the best val-objective weights, stop early.
 
     Per epoch only the training objective is computed on val (``evaluate_objective``); the
     full evaluation report is printed once at the end, for the best weights: val (after
@@ -531,7 +548,10 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
 
     optimizer = optim.AdamW(build_param_groups(model, getattr(config, "weight_decay", 0.0)),
                             lr=config.learning_rate, betas=(0.9, 0.98), eps=1e-9)
-    scheduler, sched_kind = build_scheduler(optimizer, config, len(train_dataloader))
+    n_batches = len(train_dataloader)
+    accum = resolve_grad_accum(getattr(config, "grad_accum", 1), n_batches)
+    steps_per_epoch = optimizer_steps_per_epoch(n_batches, accum)
+    scheduler, sched_kind = build_scheduler(optimizer, config, steps_per_epoch)
     freqs_cis = precompute_freqs_cis(config.window_size, config.dim_head, device=config.device)
     signal_loss_fn = build_signal_loss(config, preprocessor)
     clip = float(getattr(config, "grad_clip_norm", 1.0) or 0.0)
@@ -543,22 +563,28 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
     best_val, best_epoch, best_state = math.inf, 0, None
     stopped_early = False
     epochs_run = 0
+    n_steps, best_steps = 0, 0
 
     model.train()
     for epoch in range(config.epoch):
         epoch_start = time.time()
         sums = torch.zeros(4, device=config.device)  # detached per-task loss sums (no per-step sync)
         n_seen = 0
-        for batch in train_dataloader:
+        for bi, batch in enumerate(train_dataloader):
             losses, bsz = compute_losses(model, batch, freqs_cis, config, signal_loss_fn)
-            losses[0].backward()
+            # grad_accum K: each batch's mean loss / (batches in its group) -> the group's mean gradient
+            # (exactly the full-group gradient for equal-size batches). K=1: one update per batch.
+            gsize = min(accum, n_batches - (bi // accum) * accum)
+            (losses[0] if gsize == 1 else losses[0] / gsize).backward()
             sums += losses.detach() * bsz
             n_seen += bsz
-            # One optimizer update per batch (must stay inside the batch loop).
+            if (bi + 1) % accum and bi + 1 != n_batches:
+                continue
             if clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            n_steps += 1
             if sched_kind == "step":
                 scheduler.step()
         epochs_run = epoch + 1
@@ -576,7 +602,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
 
         improved = val_obj < best_val - min_delta
         if improved:
-            best_val, best_epoch = val_obj, epochs_run
+            best_val, best_epoch, best_steps = val_obj, epochs_run, n_steps
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
         log.info(
@@ -651,6 +677,9 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
         "best_val_objective": best_val,
         "epochs_run": epochs_run,
         "stopped_early": stopped_early,
+        "optimizer_steps": n_steps,
+        "best_optimizer_steps": best_steps,
+        "steps_per_epoch": steps_per_epoch,
         "signal_threshold_selection": selection,
         "val_eval": val_eval,
         "test_eval": test_eval,
@@ -663,6 +692,7 @@ def train_model(model, train_dataloader, validation_dataloader, test_dataloader,
             "best_epoch": best_epoch,
             "epochs_run": epochs_run,
             "stopped_early": stopped_early,
+            "optimizer_steps": n_steps,
             "best_val_objective": best_val,
             "final_train_losses": history["train"][-1] if history["train"] else None,
             "signal_threshold_selection": selection,

@@ -101,7 +101,17 @@ def tf_stats(P, close, last, tr):
 
 TF_HP = ('tf_window', 'tf_dim', 'tf_layers', 'tf_drop', 'tf_lr', 'tf_bs', 'tf_epochs', 'tf_patience', 'gather_dtype',
          'tf_shuffle', 'tf_share', 'tf_loops', 'tf_opt', 'tf_muon_lr', 'tf_wd', 'tf_ema', 'tf_noise', 'tf_crop',
-         'tf_symdrop', 'tf_eval_every')
+         'tf_symdrop', 'tf_eval_every', 'tf_grad_accum', 'tf_sched', 'tf_warmup', 'tf_min_lr_ratio')
+
+
+def _accum(v):
+    """``--tf-grad-accum`` value: 'epoch' or a positive int."""
+    if v == 'epoch':
+        return v
+    k = int(v)
+    if k < 1:
+        raise argparse.ArgumentTypeError('grad accum must be >= 1 or "epoch"')
+    return k
 
 
 def run_tf(a, fr, syms, feats, bounds):
@@ -155,13 +165,15 @@ def run_tf(a, fr, syms, feats, bounds):
             m.fit(G, st_tr, (y_tr - ym) / ys, st_va, (y_va - ym) / ys, epochs=a.tf_epochs, patience=a.tf_patience,
                   lr=a.tf_lr, bs=a.tf_bs, wd=a.tf_wd, opt=a.tf_opt, muon_lr=a.tf_muon_lr, ema=a.tf_ema,
                   noise=a.tf_noise, crop=a.tf_crop, symdrop=a.tf_symdrop, sym_cols=np.flatnonzero(symc),
-                  eval_every=a.tf_eval_every)
+                  eval_every=a.tf_eval_every, grad_accum=a.tf_grad_accum, sched=a.tf_sched, warmup=a.tf_warmup,
+                  min_lr_ratio=a.tf_min_lr_ratio)
             o = m.predict(G, st_all) * ys + ym
             full = {s: np.full((len(fr[s]), len(Hs)), np.nan) for s in syms}
             for i, s in enumerate(syms):
                 q = sym_all == i; full[s][t_all[q]] = o[q]
             fulls.append(full)
             info = {'best_ep': m.best_ep, 'best_epoch_frac': m.best_epoch_frac, 'evals_per_epoch': m.evals_per_epoch,
+                    'steps_per_epoch': m.steps_per_epoch, 'best_step': m.best_step, 'n_steps': m.n_steps,
                     'n_params': int(sum(p.numel() for p in m.net.parameters())), 'val_hist': m.hist, 'train_loss': m.train_loss, 'epoch_secs': m.epoch_secs,
                     'train_secs': m.train_secs, 'n_train': int(len(st_tr)),
                     'samples_per_s': float(len(st_tr) * len(m.train_secs) / sum(m.train_secs)),
@@ -471,6 +483,12 @@ def main():
     t.add_argument('--tf-crop', type=float, default=1.0, help='train-only random context crop, min fraction of W')
     t.add_argument('--tf-symdrop', type=float, default=0.0, help='train-only prob. of zeroing the symbol dummies')
     t.add_argument('--tf-eval-every', type=int, default=1, help='val evaluations per epoch (patience counts evals)')
+    t.add_argument('--tf-grad-accum', type=_accum, default=1,
+                   help='batches per optimizer step: 1 (default) | K | "epoch" (one step per epoch, full-epoch mean grad)')
+    t.add_argument('--tf-sched', choices=['const', 'cosine'], default='const',
+                   help='LR schedule per optimizer step (cosine: linear warmup + cosine over epochs x steps/epoch)')
+    t.add_argument('--tf-warmup', type=float, default=0.0, help='warmup fraction of the planned optimizer steps')
+    t.add_argument('--tf-min-lr-ratio', type=float, default=0.0, help='cosine floor as a fraction of the lr')
     p = sub.add_parser('report')
     p.add_argument('--spec', required=True, help='lines "label | run_tag__method"')
     p.add_argument('--ref', nargs='*', default=['harx'], help='overlay Sharpe-test references')
