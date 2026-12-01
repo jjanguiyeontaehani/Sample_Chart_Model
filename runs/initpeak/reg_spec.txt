@@ -1,4 +1,5 @@
 # label | run tag prefix | seeds   (regular 64-symbol vol TF protocol; W64 d64 2L drop0.1 bs512 lr1e-4 eval4 pat6)
+# "L:" = leader (alpha 0.25, W100, beta2 0.95) with one change
 default (g_base) | g_base | 0 1 2 3 4
 default s0 | g_base | 0
 init alpha 0.5 | ip_a0.5 | 0
@@ -46,3 +47,17 @@ a0.25 W100 + beta2 0.95 (3 seeds) | c_W100_b95 | 0 1 2
 a0.25 W32 (3 seeds) | m_W32 | 0 1 2
 a0.25 h8 (3 seeds) | m_h8 | 0 1 2
 a0.25 W100 + beta2 0.95 + h8 (3 seeds) | c_W100_b95_h8 | 0 1 2
+L: W147 | n_W147 | 0
+L: alpha 0.1 | n_a0.1 | 0
+L: alpha 0.5 | n_a0.5 | 0
+L: lr 5e-5 | n_lr5e-5 | 0
+L: lr 2e-4 | n_lr2e-4 | 0
+L: drop 0.2 | n_drop2 | 0
+L: 3 layers | n_L3 | 0
+L: eval 8/epoch pat 12 | n_ev8 | 0
+L: dim 96 | n_d96 | 0
+A: leader eval8 pat12 (5 seeds) | F_A | 0 1 2 3 4
+B: leader h8 (5 seeds) | c_W100_b95_h8 | 0 1 2 3 4
+C: leader (5 seeds) | c_W100_b95 | 0 1 2 3 4
+D: W147 h8 eval8 (3 seeds) | D_W147_h8_ev8 | 0 1 2
+D: W100 h8 eval8 (3 seeds) | D_W100_h8_ev8 | 0 1 2
