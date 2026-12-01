@@ -250,6 +250,16 @@ GPU 연산이 병목이라 loader 차이는 3% 이내다. 64종목에서는 gath
 - **주식 4종목(fold 2, train 2년, 일봉 결정 시점)에서는 지연 일반화가 없다(확인됨, 이 설정 한정)**: vol은 약 180 step에 외운다. val은 초기 최소 0.62(step 83-86) → 암기 뒤 약 1.05 → 후반 0.70-0.76까지만 회복하고, 이 회복은 wd 0에서도 생긴다. sig(삼중 장벽 k=0.5)는 val CE가 암기 뒤 폭발하고 회복하지 않는다. 늦은 모델의 test는 초기 best보다 나쁘다(vol MSE 0.385 vs 0.320, 같은 행 HGB 0.307, 기존 HGB 0.274).
 - **보류 사유와 남은 일**: 소유자 결정으로 초기 val 봉우리를 줄이는 init/lr 설정을 먼저 한다. 16·64종목 run, `ret`(미래 log 수익률) 격자, 300k step 연장이 남았다. `vol_s4_wd1_ck`, `sig_s4_wd1_ck`, `ret_s4_wd1`은 30k step 체크포인트(`checkpoints/grok/<name>/last.pt`)에서 멈췄다. 같은 인자에 `--resume <name> --steps 300000`을 붙이면 이어서 돈다. 예: `python scripts/grokking.py stock --target vol --set s4 --years 2 --wd 1.0 --steps 300000 --ckpt-every 10000 --name vol_s4_wd1_ck --resume vol_s4_wd1_ck`. 인자나 데이터 fingerprint가 다르면 실패한다. 재개 결과가 끊지 않은 학습과 같은지 CPU 테스트와 GPU에서 확인했다.
 
+### 8.4 초기화·학습 파라미터 테스트 (branch `exp/init-peak`)
+
+소유자 요청: 암기 직후 val loss가 치솟는 "초기 봉우리"를 줄이는 설정을 찾고, 정규 64종목 프로토콜에서 파라미터를 더 찾는다. 4종목 설정은 쓰지 않았다. 선택은 val로만 했고 test는 최종 후보 5개에서 한 번만 봤다. 전체 표는 `runs/initpeak/leaderboard.md`.
+
+- **봉우리는 init·lr로 없앨 수 없다(확인됨)**: 작은 full-batch TF(64종목, vol/sig/ret, 3 seed)에서 init 배율 α(1/0.5/0.25/0.1), lr(1e-3/3e-4/1e-4), warmup 100/1000, wd 0.1/1, head zero-init, 잔차 scale, cosine을 바꿔 봤다. 최적점(약 50-150 step) 뒤 val 상승은 모든 설정에 남는다. 작은 init(α 0.1-0.25)은 최적점을 조금 낮춘다(ret 0.836 vs 0.851, sig 1.085 vs 1.089, vol은 잡음 수준). lr을 낮추면 봉우리가 오히려 늦고 높다.
+- **정규 프로토콜에서는 작은 init이 단일 모델을 낫게 한다(확인됨)**: α 0.25(모든 2차원 이상 가중치 ×0.25, pos 제외)로 3 seed val MSE h7/h30이 0.2413/0.1170 → 0.2387/0.1148, QLIKE h7이 0.564 → 0.548이다. 같이 효과가 있는 것은 긴 window(W100-147), AdamW β2 0.95, 8 head, val 8회/epoch(patience 12)였다. 크기, dropout, wd, lr, batch, clip, eps, Muon, schedule, Huber/QLIKE 손실은 차이가 없거나 나빴다.
+- **최종(5 seed, test 1회)**: D = α 0.25 + W147 + 8 head + β2 0.95 + val 8회/epoch. 단일 모델 test MSE h7/h30이 0.2569/0.1250 → 0.2525/0.1202, seed 표준편차는 약 절반이다(s0끼리 -2.6%/-8.0%, p<0.001). 5 seed 앙상블끼리는 MSE -0.6%/-1.7%(p>0.2), QLIKE -2.2%/-3.2%(p=0.003/0.05)로 이득이 작다. W100 변형(A·B)의 앙상블도 비슷하다(QLIKE -2.6 ~ -4.0%, p<0.001). 여전히 통합 HGB보다 MSE +4.4%/+5.3% 나쁘다(기본 앙상블은 +5.1%/+7.1%).
+- **권장**: TF를 쓸 때 `--tf-init-scale 0.25 --tf-beta2 0.95 --tf-window 100`(+ `--tf-heads 8 --tf-eval-every 8 --tf-patience 12`)을 쓴다. 단일 모델에서 이득이 확실하고, 앙상블에서는 QLIKE가 조금 좋아진다. W147은 val이 가장 좋지만 test는 W100과 같고 비용이 약 1.5배다. 변동성 기본 모델은 계속 HGB다.
+- 구현(모두 opt-in, 기본값은 비트 단위로 같음, 테스트로 확인): `model/init_scale.py`, `scripts/vol_exp.TF`(init_scale·head_zero·res_scale·ff·attn_drop, fit의 betas·eps·clip·loss·linear schedule), `pooled_exp.py --tf-*` 플래그, `scripts/init_peak.py`(재개 가능한 병렬 queue와 val leaderboard), `scripts/reg_board.py`(정규 프로토콜 seed 평균 val/test 표).
+
 ## 9. 한계 (요약)
 
 비용은 회전당 5/10bp 고정, 슬리피지·세금 없음(현금 수익·차입 비용은 옵션, 기본 0), test 약 4.4년·3구간이라 ΔSharpe 0.2 정도는 검출하기 어렵다. 정책 선택 기준은 val Sharpe가 기본이고 Calmar/MDD 기준은 test에서 나아지지 않았다. HGB 하이퍼파라미터는 고정. Transformer 변동성 head는 64종목에서 epoch 안 early stopping + seed 앙상블로 HAR-X를 이기지만 여전히 HGB보다 나쁘고, 약 0.5 epoch 뒤 과적합한다(8.1절). epoch당 1 step(원래 방식)은 단일 모델만 조금 낫고 앙상블에서는 차이가 없다(8.2절). 투자 조언이 아니다.

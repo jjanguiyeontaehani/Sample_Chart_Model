@@ -3,3 +3,4 @@ default (g_base) | g_base | 0 1 2 3 4
 A: a0.25 W100 b2 0.95 eval8 pat12 | F_A | 0 1 2 3 4
 B: a0.25 W100 b2 0.95 h8 | c_W100_b95_h8 | 0 1 2 3 4
 C: a0.25 W100 b2 0.95 | c_W100_b95 | 0 1 2 3 4
+D: a0.25 W147 h8 b2 0.95 eval8 pat12 | D_W147_h8_ev8 | 0 1 2 3 4
